@@ -515,7 +515,7 @@ class Controller:
         self.state = "idle"
         self.context = AppContext()
         self.last_text = ""  # 最近一次听写的整理结果，供一键总结使用
-        self.push_to_talk = bool(self.settings.get("push_to_talk"))
+        self.push_to_talk = bool(self.settings.get("push_to_talk"))  # 初值；setup_hotkeys() 每次重建时刷新
         self._front_pid = None
         self._force_paste = False  # 胶囊 ✓ 明确要求写进原输入框
         self._ax_nudged = False  # 每次运行最多自动弹一次授权引导
@@ -604,6 +604,9 @@ class Controller:
         self.hotkeys.clear()
         dictate = self.settings.get("hotkey_dictate")
         ask = self.settings.get("hotkey_ask")
+        # 每次重建都按当前设置重新判断「按住说话」：设置里改完保存要立即生效。
+        # 旧实现只在构造时读一次，勾了「按住快捷键说话」必须重启应用才起作用。
+        self.push_to_talk = bool(self.settings.get("push_to_talk"))
         if self.push_to_talk:
             self.hotkeys.register(
                 dictate,
@@ -784,9 +787,28 @@ class Controller:
             )
             self.session.sig_result.emit(result)
         except Exception as exc:
-            self.session.sig_error.emit(f"识别失败：{exc}")
+            self._recover_to_idle(f"识别失败：{type(exc).__name__}: {exc}")
+
+    def _recover_to_idle(self, message: str) -> None:
+        """识别 / 输出链路意外失败后的统一收尾：回到 idle 并提示用户。
+
+        begin() 与 toggle() 都要求 state == "idle" 才会动作。失败后如果不复位，
+        state 会一直停在 transcribing，快捷键从此按了没反应，只能重启应用。
+        先发 idle 让浮层收起，再发错误提示（浮层短暂显示后自动消失）。
+        """
+        log_note(message)
+        self.state = "idle"
+        self.session.sig_state.emit("idle", "")
+        self.session.sig_error.emit(message)
 
     def on_result(self, result):
+        try:
+            self._write_result(result)
+        except Exception as exc:
+            # 输出链路意外抛异常（例如剪贴板不可用）：和识别失败一样必须回到 idle
+            self._recover_to_idle(f"文字输出失败：{type(exc).__name__}: {exc}")
+
+    def _write_result(self, result):
         # 无论本次有没有识别到文字都必须清掉标记，否则「空结果」会把
         # 强制粘贴误留到下一次听写。
         force = self._force_paste

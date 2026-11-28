@@ -39,6 +39,7 @@ PILL_RESIZE_ZONE = 16  # 右边缘拉伸热区宽度（鼠标移上去变左右�
 PILL_PROX = 26          # 鼠标进入窗口四周此像素范围内即显示提示，提高靠近灵敏度
 TIP_H = 30              # 窗口顶部预留的透明带高度，专门绘制悬停提示气泡
 NOISE_FLOOR = 0.16     # 波形底噪门限：静音时归 0，波形静止
+ERROR_HOLD_MS = 5000   # 错误提示在屏幕上的停留时间：到点自动收起（完整信息同时走托盘气泡）
 
 
 def _mix(a: QColor, b: QColor, t: float) -> QColor:
@@ -883,6 +884,9 @@ class RecordingOverlay(QObject):
     永不丢失；由 overlay_style 设置决定当前显示哪一个，另一组保持透明+穿透。
     ×/✓ 只在 pill 样式且录音中可点击：× 取消（丢弃），✓ 确认（提交）；
     胶囊整条可拖动、右边缘可拉伸调宽，位置与宽度都记入配置，重启后保持。
+
+    错误提示（state="error"）只停留 ERROR_HOLD_MS 毫秒，到点自动收起；出错前若正在
+    录音，则收起后回到录音显示。
     """
 
     cancel_requested = Signal()
@@ -925,6 +929,13 @@ class RecordingOverlay(QObject):
         self._done_at = 0.0
         self._maintain_timer = QTimer(self)
         self._maintain_timer.timeout.connect(self._maintain)
+        # 错误提示的自动收起计时（单发）。错误浮层是跨 Space、置顶的常驻窗口，
+        # 不能一直挡在屏幕上。
+        self._error_hold_ms = ERROR_HOLD_MS
+        self._resume_after_error = False  # 出错前正在录音：提示收起后回到录音显示
+        self._error_timer = QTimer(self)
+        self._error_timer.setSingleShot(True)
+        self._error_timer.timeout.connect(self._dismiss_error)
         self._place()
         # 关键：三个窗口从启动就常驻（show 一次后永不 hide）。
         # macOS 上窗口一旦 hide()/orderOut 再 show，window server 会丢弃
@@ -1029,6 +1040,7 @@ class RecordingOverlay(QObject):
 
     # ------------------------------------------------------------ 状态
     def set_state(self, state: str, text: str = "") -> None:
+        previous = self._state
         self._state = state
         self._status = text or {
             "recording": "正在聆听…",
@@ -1036,6 +1048,16 @@ class RecordingOverlay(QObject):
             "done": "已写入",
             "error": "请查看设置",
         }.get(state, "")
+        # 任何状态变化都取消上一次错误的收起计时：「出错后马上又开始听写」时，
+        # 迟到的计时器不能把正在显示的录音浮层收掉。
+        self._error_timer.stop()
+        if state == "error":
+            if previous != "error":
+                # 连续多条错误沿用第一条出错时的状态
+                self._resume_after_error = previous == "recording"
+            self._error_timer.start(self._error_hold_ms)
+        else:
+            self._resume_after_error = False
         if state == "recording":
             self._live_text = ""
             self._done_at = 0.0
@@ -1043,12 +1065,14 @@ class RecordingOverlay(QObject):
             self.pill_window.reset()
 
         # 只有「录音中」才显示浮层；结束后（识别/完成）不再在屏幕上显示文字，
-        # 识别结果直接写入输入框。「error」仍显示，方便用户立刻看到错误。
+        # 识别结果直接写入输入框。「error」仍显示，方便用户立刻看到错误，
+        # 但只停留 ERROR_HOLD_MS 毫秒，到点由 _dismiss_error 自动收起。
         active = state in ("recording", "error")
         if active:
             self._place()
             if self._style == "pill":
-                self.pill_window.set_interactive(True)
+                # 错误状态下没有可确认 / 可取消的内容：胶囊保持点击穿透
+                self.pill_window.set_interactive(state == "recording")
                 self.pill_window.set_visible(True)
                 self.pill_window.show_overlay()
             else:
@@ -1070,6 +1094,22 @@ class RecordingOverlay(QObject):
             # 切换样式时，apply_style 会误以为「会话仍在进行」而把浮层弹出来。
             self._state = "idle"
         self._sync_text()
+
+    def _dismiss_error(self) -> None:
+        """错误提示停留够时间后自动收起。
+
+        旧实现里没有任何东西把 error 状态切走：开始录音失败（最常见的是首次使用
+        还没给麦克风权限）之后不会有 done 状态来收场，浮层就一直留在屏幕顶部——
+        跨 Space、置顶——直到下一次成功的听写才消失。
+        """
+        if self._state != "error":
+            return
+        if self._resume_after_error:
+            # 出错前正在录音，且此后没有新的状态到来（Controller 每次切换都会发
+            # sig_state）：录音仍在进行，回到录音显示，而不是把浮层收掉。
+            self.set_state("recording")
+        else:
+            self.set_state("idle")
 
     def _sync_text(self) -> None:
         is_live = self._state == "recording" and bool(self._live_text)
