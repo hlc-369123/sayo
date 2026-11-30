@@ -10,6 +10,7 @@ POSIX 用 flock；Windows 没有 flock，用内核命名互斥量（_acquire_gui
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,9 @@ def _release_lock_in_this_process() -> None:
 @pytest.fixture(autouse=True)
 def _isolated_data_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("SAYO_DATA", str(tmp_path))
+    # Windows 的互斥量在登录会话内全局唯一：用一个随机名字，免得本机正开着 sayo 时，
+    # 测试进程（以及它起的子进程）全被当成「第二个实例」。
+    monkeypatch.setenv("SAYO_INSTANCE_MUTEX", "Local\\sayo.test." + uuid.uuid4().hex)
     yield
     _release_lock_in_this_process()
 
@@ -152,7 +156,8 @@ def test_windows_branch_keeps_handle_for_new_mutex(monkeypatch, _fake_mutex_scop
     assert main_mod._acquire_gui_instance_lock_win() is True
     assert main_mod._INSTANCE_MUTEX_HANDLE == 0x1234
     assert fake.closed == []
-    assert fake.created_names == [main_mod._INSTANCE_MUTEX_NAME]
+    # 名字来自环境变量（测试夹具设的随机名），未设置时才是正式名字
+    assert fake.created_names == [os.environ.get("SAYO_INSTANCE_MUTEX") or main_mod._INSTANCE_MUTEX_NAME]
 
 
 def test_windows_branch_rejects_existing_mutex(monkeypatch, _fake_mutex_scope):

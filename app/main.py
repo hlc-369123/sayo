@@ -133,12 +133,16 @@ def _acquire_gui_instance_lock_win() -> bool:
     global _INSTANCE_MUTEX_HANDLE
     try:
         import ctypes
+        import os
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
         kernel32.CreateMutexW.restype = ctypes.c_void_p
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.CloseHandle.restype = ctypes.c_int
-        handle = kernel32.CreateMutexW(None, 0, _INSTANCE_MUTEX_NAME)
+        # 互斥量名可由环境变量替换：测试用一个随机名字，这样本机开着 sayo 时跑测试，
+        # 测试进程不会被当成「第二个实例」而全部被拒。
+        name = os.environ.get("SAYO_INSTANCE_MUTEX") or _INSTANCE_MUTEX_NAME
+        handle = kernel32.CreateMutexW(None, 0, name)
         if not handle:
             raise OSError(f"CreateMutexW 失败，错误码 {ctypes.get_last_error()}")
         if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
