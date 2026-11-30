@@ -244,3 +244,174 @@ def test_start_honours_configured_input_device(monkeypatch):
     rec.start()
     assert seen == [2]
     rec.stop()
+
+
+# ------------------------------------- 首选设备打不开时的回退（Windows 多实例实测的设备表）
+WIN_DEVICES = [
+    {"name": "Microsoft Sound Mapper - Input", "max_input_channels": 2,
+     "max_output_channels": 0, "default_samplerate": 48000.0},
+    {"name": "麦克风阵列 (Synaptics Audio)", "max_input_channels": 2,
+     "max_output_channels": 0, "default_samplerate": 48000.0},
+    {"name": "Primary Sound Capture Driver", "max_input_channels": 2,
+     "max_output_channels": 0, "default_samplerate": 48000.0},
+    {"name": "麦克风阵列 2 (Synaptics Audio capture)", "max_input_channels": 2,
+     "max_output_channels": 0, "default_samplerate": 48000.0},
+    {"name": "耳机 (Bluetooth)", "max_input_channels": 1,
+     "max_output_channels": 2, "default_samplerate": 8000.0},
+]
+
+
+def _install_fake_sounddevice_win(monkeypatch, busy=(), devices=None, default_input=1):
+    """默认输入是收不到声音的「麦克风阵列」；busy 里的设备打不开（内核流被别的实例占用）。
+
+    返回 opened：每次开流请求的设备索引，None 表示系统默认。
+    """
+    devices = WIN_DEVICES if devices is None else devices
+    opened = []
+
+    def query_devices(*args, **kwargs):
+        if "device" in kwargs:
+            return devices[int(kwargs["device"])]
+        if kwargs.get("kind") == "input":
+            return devices[default_input]
+        return devices
+
+    class FakeStream:
+        def __init__(self, device=None, **_kwargs):
+            opened.append(device)
+            real = default_input if device is None else device  # PortAudio 把 None 换成默认索引
+            if real in busy:
+                raise OSError(f"[PaErrorCode -9966] {devices[real]['name']} unavailable")
+            self.device = real
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+        def abort(self):
+            pass
+
+    fake = types.SimpleNamespace(
+        query_devices=query_devices,
+        default=types.SimpleNamespace(device=(default_input, 0)),
+        InputStream=lambda **kwargs: FakeStream(**kwargs),
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    monkeypatch.setattr(Recorder, "_start_guard", lambda self: None)
+    return opened
+
+
+def _stop_quickly(rec):
+    """不等 stop() 里的 2 秒兜底：直接告诉它流已经 inactive。"""
+    rec._inactive_event.set()
+    rec.stop()
+
+
+def test_busy_backup_device_falls_to_next_candidate_not_dead_default(monkeypatch):
+    """自动选出的备用设备被占用（多开一个实例就会这样）：先试其余候选，不能悄悄掉回
+    刚被自检判为「收不到声音」的系统默认。"""
+    import time as _t
+    Recorder.invalidate_device_cache()
+    opened = _install_fake_sounddevice_win(monkeypatch, busy={3})
+    rec = Recorder({})
+    Recorder._device_cache[rec._device_signature()] = (
+        _t.time(), 3, "系统默认输入「麦克风阵列 (Synaptics Audio)」收不到声音，已自动切换到「麦克风阵列 2 (Synaptics Audio capture)」")
+
+    rec.start()
+    assert opened == [3, 4]
+    assert rec.device_name == "耳机 (Bluetooth)"
+    assert "麦克风阵列 2 (Synaptics Audio capture)" in rec.auto_device_note
+    assert "耳机 (Bluetooth)" in rec.auto_device_note
+    _stop_quickly(rec)
+
+    # 换成的设备已记进缓存：之后的录音直接用它，不再把打不开的设备试一遍
+    rec.start()
+    assert opened == [3, 4, 4]
+    _stop_quickly(rec)
+
+
+def test_all_candidates_busy_falls_back_to_default_with_note(monkeypatch):
+    import time as _t
+    Recorder.invalidate_device_cache()
+    opened = _install_fake_sounddevice_win(monkeypatch, busy={3, 4})
+    rec = Recorder({})
+    Recorder._device_cache[rec._device_signature()] = (_t.time(), 3, "旧说明")
+    rec.start()
+    assert opened == [3, 4, None]
+    assert rec.device_name == "麦克风阵列 (Synaptics Audio)"
+    assert "已回退系统默认" in rec.auto_device_note
+    _stop_quickly(rec)
+
+
+def test_configured_device_unavailable_keeps_default_fallback(monkeypatch):
+    """设置里手动指定的麦克风打不开：维持原行为，直接回退系统默认，不擅自换别的麦。"""
+    Recorder.invalidate_device_cache()
+    opened = _install_fake_sounddevice_win(monkeypatch, busy={3})
+    rec = Recorder({"input_device": 3})
+    rec.start()
+    assert opened == [3, None]
+    assert rec.device_name == "麦克风阵列 (Synaptics Audio)"
+    assert "已回退系统默认" in rec.auto_device_note
+    _stop_quickly(rec)
+
+
+def test_default_aliases_are_never_backup_candidates(monkeypatch):
+    """「Microsoft Sound Mapper - Input」「Primary Sound Capture Driver」都是系统默认的别名：
+    默认收不到声音时换过去，等于没换。"""
+    _install_fake_sounddevice_win(monkeypatch)
+    names = [name for _idx, name in Recorder._input_candidates(1)]
+    assert names == ["麦克风阵列 2 (Synaptics Audio capture)", "耳机 (Bluetooth)"]
+
+
+def test_probe_never_switches_to_a_default_alias(monkeypatch):
+    Recorder.invalidate_device_cache()
+    _install_fake_sounddevice_win(monkeypatch)
+    probed = []
+
+    def probe(idx, seconds=0.18):
+        probed.append(idx)
+        return 0.0 if idx in (1, 3) else 1.0   # 默认和内核流都不健康，别名和耳机「健康」
+
+    monkeypatch.setattr(recorder_mod, "probe_input_device", probe)
+    idx, note = Recorder({}).auto_input_device()
+    assert probed == [1, 3, 4], "别名不应被探测"
+    assert idx == 4 and "耳机 (Bluetooth)" in note
+
+
+def test_probe_remembers_working_device_by_name(monkeypatch):
+    Recorder.invalidate_device_cache()
+    _install_fake_sounddevice_win(monkeypatch)
+    monkeypatch.setattr(recorder_mod, "probe_input_device",
+                        lambda idx, seconds=0.18: 1.0 if idx == 3 else 0.0)
+    Recorder({}).auto_input_device()
+    assert Recorder._last_good_name == "麦克风阵列 2 (Synaptics Audio capture)"
+
+
+def test_cache_miss_reuses_last_working_device_by_name(monkeypatch):
+    """设备列表变了、缓存对不上：按名字找回上次可用的设备（索引已经变了），不直接掉回
+    刚被判定没声音的系统默认，也不在按键路径上做同步探测。"""
+    Recorder.invalidate_device_cache()
+    _install_fake_sounddevice_win(
+        monkeypatch,
+        devices=[{"name": "新插入的 USB 麦克风", "max_input_channels": 1,
+                  "max_output_channels": 0, "default_samplerate": 48000.0}] + WIN_DEVICES,
+        default_input=2)
+    Recorder._last_good_name = "麦克风阵列 2 (Synaptics Audio capture)"
+
+    def should_not_run(*_a, **_k):
+        raise AssertionError("录音路径不应同步探测设备")
+
+    monkeypatch.setattr(recorder_mod, "probe_input_device", should_not_run)
+    idx, note = Recorder({}).auto_input_device(blocking=False)
+    assert idx == 4 and "麦克风阵列 2 (Synaptics Audio capture)" in note
+
+
+def test_invalidate_device_cache_forgets_last_working_device():
+    Recorder._last_good_name = "x"
+    Recorder.invalidate_device_cache()
+    assert Recorder._last_good_name is None
