@@ -35,7 +35,8 @@ _HEALTHY_RATIO = 0.6       # 有效块占比 ≥ 此值才算可用输入设备
 _CACHE_TTL = 120.0         # 探测结果缓存秒数；设备列表变化会立即失效
 _PROBE_LOCK = threading.Lock()
 # 「跟随系统默认」在 PortAudio 里的别名：都指向同一个默认设备。默认收不到声音时
-# 把它们当备用设备换过去，等于没换。
+# 把它们当备用设备换过去，等于没换。英文名只作兜底：真正可靠的是按位置判断
+# （Recorder._default_alias_indexes），因为 DirectSound 那个别名的名字会随系统显示语言变。
 _DEFAULT_ALIASES = frozenset({
     "microsoft sound mapper - input",  # Windows MME 映射器
     "primary sound capture driver",    # Windows DirectSound 主捕获设备
@@ -193,6 +194,25 @@ class Recorder:
             return "unknown"
 
     @staticmethod
+    def _default_alias_indexes(sd) -> set[int]:
+        """「跟随系统默认」的别名在设备表里的位置。
+
+        PortAudio 里 MME 的第一台设备是声音映射器（Microsoft Sound Mapper - Input），
+        Windows DirectSound 的第一台是主声音捕获驱动程序，两者都只是系统默认的另一个
+        入口。按位置判断而不按名字：名字会随系统显示语言变（中文系统上是
+        「主声音捕获驱动程序」），只按英文名排除在非英文系统上会漏。
+        """
+        try:
+            first: dict[str, int] = {}
+            for i, d in enumerate(sd.query_devices()):
+                api = str(sd.query_hostapis(int(d["hostapi"]))["name"])
+                if api.startswith("MME") or api.startswith("Windows DirectSound"):
+                    first.setdefault(api, i)
+            return set(first.values())
+        except Exception:
+            return set()
+
+    @staticmethod
     def _input_candidates(default_idx: int | None) -> list[tuple[int, str]]:
         """候选输入设备，内置麦克风优先（探测到健康设备即可提前结束）。"""
         try:
@@ -200,11 +220,12 @@ class Recorder:
         except Exception:
             return []
         out = []
+        aliases = Recorder._default_alias_indexes(sd)
         for i, d in enumerate(sd.query_devices()):
             if d.get("max_input_channels", 0) <= 0 or i == default_idx:
                 continue
             name = str(d.get("name", ""))
-            if name.lower() in _DEFAULT_ALIASES:
+            if i in aliases or name.lower() in _DEFAULT_ALIASES:
                 continue  # 系统默认的别名：换过去等于没换
             low = name.lower()
             builtin = any(k in low for k in
