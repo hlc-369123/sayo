@@ -2,8 +2,12 @@ name: Build Windows package
 
 # 手动出 Windows 安装包（Setup.exe / 免安装 ZIP）：只作为工作流产物供下载，
 # 不创建 Release、不动 main。正式发版仍走 release.yml（推 v* 标签）；
-# 这个工作流用于发版前先在 Windows 构建机上验证包，可在任意分支上触发。
+# 这个工作流用于发版前先在 Windows 构建机上验证包。GitHub 只登记默认分支上的工作流，
+# 所以合进 main 之前，靠指向 main 的 PR 来触发它（PR 事件使用 PR 分支里的工作流文件）；
+# 合并之后也可以在任意分支上手动触发。
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
