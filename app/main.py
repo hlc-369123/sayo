@@ -26,7 +26,7 @@ from .core.live import LiveTranscriber
 from .core.model_bootstrap import ModelBootstrap
 from .core import model_download
 from .core.offline import enforce_offline_lock, offline_lock_active
-from .core.pipeline import AppContext, DictationPipeline
+from .core.pipeline import AppContext, DictationPipeline, make_text_engine
 from .core.recorder import Recorder, RecorderError, read_wav
 from .core.storage import Storage
 from .platform import permissions
@@ -410,6 +410,7 @@ def self_check(settings: Settings) -> int:
     for line in accel.status_lines():
         print("加速：", line)
     print("推理配置：", accel.capability_summary(settings.data))
+    print("大模型：", make_text_engine(settings.data).status())
     print("数据目录：", settings.path.parent)
     print("历史条数：", len(storage.search_history()))
     try:
@@ -790,7 +791,11 @@ class Controller:
         if self.settings.get("save_audio", False) and audio.size:
             audio_path = self.recorder.save_wav(audio)
         self.state = "transcribing"
-        self.session.sig_state.emit("transcribing", "本地识别与润色中…")
+        # 用了外部大模型就如实提示「要联网等待」，不把它说成「本地」
+        self.session.sig_state.emit(
+            "transcribing",
+            "识别中，随后交给外部大模型…"
+            if self.pipeline.uses_remote_llm(self.mode) else "本地识别与润色中…")
         mode, ctx = self.mode, self.context
         self.executor.submit(self._work, audio, mode, ctx, seconds, audio_path, device_name)
 

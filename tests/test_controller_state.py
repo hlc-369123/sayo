@@ -48,6 +48,9 @@ class _Pipeline:
 
     error: Exception | None = None
 
+    def uses_remote_llm(self, mode):
+        return False
+
     def process(self, audio, **kwargs):
         if self.error is not None:
             raise self.error
@@ -218,3 +221,15 @@ def test_new_dictation_gets_a_fresh_retry_budget(rig):
     assert ctrl.state == "recording" and ctrl._silent_retries == 0
     ctrl._on_silent_stream("fake-mic")
     assert ctrl._silent_retries == 1
+
+
+def test_transcribing_hint_is_honest_about_remote_llm(rig, monkeypatch):
+    """等外部大模型时浮层如实提示，不再写成「本地识别与润色中」。"""
+    ctrl = rig.ctrl
+    states, texts = _spy(ctrl, "sig_state"), []
+    ctrl.session.sig_state.connect(lambda state, text: texts.append(text), Qt.DirectConnection)
+    monkeypatch.setattr(rig.pipeline, "uses_remote_llm", lambda mode: True)
+    ctrl.toggle()
+    ctrl.stop()
+    assert states[-2:] == ["recording", "transcribing"]
+    assert "外部大模型" in texts[-1] and "本地" not in texts[-1]

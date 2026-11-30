@@ -102,7 +102,7 @@ class HistoryWindow(QWidget):
             QMessageBox.information(self, "请稍候", "上一次重新整理还在进行中。")
             return
         self._reorg_busy = True
-        self.lb.setText("本机模型重新整理中…（完成后自动刷新）")
+        self.lb.setText("大模型重新整理中…（完成后自动刷新）")
         rid, raw, bundle = row["id"], row["raw_text"], row.get("bundle_id", "")
         threading.Thread(
             target=self._reorg_work, args=(rid, raw, bundle), daemon=True,
@@ -111,12 +111,12 @@ class HistoryWindow(QWidget):
     def _reorg_work(self, rid: int, raw: str, bundle_id: str):
         try:
             p = self.pipeline
-            from ..core.pipeline import resolve_tone
+            from ..core.pipeline import LLM_SOURCES, resolve_tone
             tone = resolve_tone(p.settings, bundle_id)
             polished = p.polisher.polish(raw, tone=tone).text
             organized, source = p.llm.organize(
                 polished, hotwords=p.dictionary.hotwords())
-            final = organized if source == "local-llm" and organized else polished
+            final = organized if source in LLM_SOURCES and organized else polished
             self.storage.update_history_polished(rid, final)
             self.reorganized.emit(rid, final)
         except Exception as exc:  # 后台失败也要恢复按钮状态
