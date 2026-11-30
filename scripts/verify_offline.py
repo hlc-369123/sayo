@@ -27,7 +27,14 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def check_models() -> dict:
+def check_models(expect_unbundled: bool = False) -> dict:
+    """校验 models/ 下的权重。
+
+    expect_unbundled=True 用于「安装包刻意不捆模型」的构建机：此时文件缺失是
+    设计如此（首启由 app/core/model_bootstrap.py 下载并按同一份 manifest 校验），
+    不能判为失败——否则构建日志会打出「请勿发布该安装包」，与实际发布动作自相
+    矛盾。文件存在但校验和不对，仍然算失败。
+    """
     manifest = json.loads((ROOT / "models" / "manifest.json").read_text(encoding="utf-8"))
     results = []
     for rel, meta in manifest["files"].items():
@@ -36,6 +43,9 @@ def check_models() -> dict:
             if meta.get("optional"):
                 results.append({"file": rel, "ok": True, "skipped": True,
                                 "reason": "可选文件未随 --lite 构建分发"})
+            elif expect_unbundled:
+                results.append({"file": rel, "ok": True, "skipped": True,
+                                "reason": "不随安装包分发，首启自动下载并校验"})
             else:
                 results.append({"file": rel, "ok": False, "reason": "文件缺失"})
             continue
@@ -89,10 +99,12 @@ def runtime_test() -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check-models", action="store_true")
+    ap.add_argument("--expect-unbundled", action="store_true",
+                    help="构建机专用：模型不随安装包分发，缺失不算失败")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
-    models = check_models()
+    models = check_models(expect_unbundled=args.expect_unbundled)
     report: dict = {"models": models}
     if not args.check_models:
         report["source_audit"] = audit()
@@ -115,7 +127,11 @@ def main() -> int:
             print(f"[{'OK' if rt['ok'] else 'FAIL'}] 断网实测：网络封锁={rt['network_blocked']}，"
                   f"识别结果={rt.get('text') or rt.get('reason')}，耗时={rt.get('elapsed_ms','-')} ms，"
                   f"后端={rt.get('backend','-')}/{rt.get('precision','-')}")
-        print("结论：", "通过 · 可在完全断网环境运行" if passed else "未通过 · 请勿发布该安装包")
+        if args.expect_unbundled:
+            print("结论：", "通过 · 安装包不含语音模型，首启后台下载并按 SHA-256 校验"
+                  if passed else "未通过 · 请勿发布该安装包")
+        else:
+            print("结论：", "通过 · 可在完全断网环境运行" if passed else "未通过 · 请勿发布该安装包")
     return 0 if passed else 1
 
 

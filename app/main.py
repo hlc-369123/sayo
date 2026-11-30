@@ -22,6 +22,7 @@ from .config import (
     APP_NAME, APP_VERSION, Settings, logs_dir, models_dir, resource_root, user_models_dir,
 )
 from .core.asr import ASREngine
+from .core.instance_wake import WakeListener, request_wake
 from .core.live import LiveTranscriber
 from .core.model_bootstrap import ModelBootstrap
 from .core import model_download
@@ -117,6 +118,38 @@ def log_note(message: str, filename: str = "runtime.log") -> None:
 # ------------------------------------------------------------------ 单实例锁
 # 保活文件描述符：一旦被 GC 关闭，flock 立刻释放，锁就形同虚设。
 _INSTANCE_LOCK_FD: int | None = None
+# Windows 没有 flock：改用内核命名互斥量。同理，句柄必须一直持有到进程退出。
+_INSTANCE_MUTEX_HANDLE: int | None = None
+_INSTANCE_MUTEX_NAME = "Local\\sayo.gui.instance"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _acquire_gui_instance_lock_win() -> bool:
+    """Windows 分支：内核命名互斥量，语义与 flock 一致。
+
+    Local\\ 前缀把互斥量限定在当前登录会话：同一用户再点一次图标会被拦下，
+    别的用户 / 会话里的实例互不影响。进程退出（含崩溃）时内核自动回收，
+    不留过期锁。异常处理与 POSIX 分支相同：一律 fail-open（放行）。
+    """
+    global _INSTANCE_MUTEX_HANDLE
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.CreateMutexW(None, 0, _INSTANCE_MUTEX_NAME)
+        if not handle:
+            raise OSError(f"CreateMutexW 失败，错误码 {ctypes.get_last_error()}")
+        if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)  # 已有实例持有：自己这份句柄不必留
+            return False
+        _INSTANCE_MUTEX_HANDLE = handle
+        return True
+    except Exception as exc:
+        log_note(f"单实例锁初始化失败（已放行）：{type(exc).__name__}: {exc}")
+        return True
 
 
 def _acquire_gui_instance_lock() -> bool:
@@ -129,14 +162,17 @@ def _acquire_gui_instance_lock() -> bool:
 
     用 flock 而非 pidfile：锁由内核持有，进程退出（含崩溃）自动释放，
     不会留下过期锁文件把后续正常启动挡在门外。
+    Windows 没有 flock，改用内核命名互斥量（_acquire_gui_instance_lock_win）。
     --self-check / --file / --cli 不走 GUI 分支，不受此锁影响。
 
     任何异常一律 fail-open（放行）：宁可退化成多实例，也绝不让应用起不来。
     """
+    if sys.platform == "win32":
+        return _acquire_gui_instance_lock_win()
     global _INSTANCE_LOCK_FD
     import os
     try:
-        import fcntl  # macOS / Linux；Windows 无此模块
+        import fcntl  # macOS / Linux
     except ImportError:
         return True
     try:
@@ -515,7 +551,7 @@ class Controller:
         self.state = "idle"
         self.context = AppContext()
         self.last_text = ""  # 最近一次听写的整理结果，供一键总结使用
-        self.push_to_talk = bool(self.settings.get("push_to_talk"))
+        self.push_to_talk = bool(self.settings.get("push_to_talk"))  # 初值；setup_hotkeys() 每次重建时刷新
         self._front_pid = None
         self._force_paste = False  # 胶囊 ✓ 明确要求写进原输入框
         self._ax_nudged = False  # 每次运行最多自动弹一次授权引导
@@ -604,6 +640,9 @@ class Controller:
         self.hotkeys.clear()
         dictate = self.settings.get("hotkey_dictate")
         ask = self.settings.get("hotkey_ask")
+        # 每次重建都按当前设置重新判断「按住说话」：设置里改完保存要立即生效。
+        # 旧实现只在构造时读一次，勾了「按住快捷键说话」必须重启应用才起作用。
+        self.push_to_talk = bool(self.settings.get("push_to_talk"))
         if self.push_to_talk:
             self.hotkeys.register(
                 dictate,
@@ -646,7 +685,29 @@ class Controller:
         Recorder.invalidate_device_cache()  # 重听一次，别继续沿用坏设备
         self._force_probe_next = True  # 这次允许同步探测（重试值得等 0.5s，找健康设备）
         self.state = "idle"
+        retries = self._silent_retries
         self.begin()
+        # 这是同一次听写里的自动重试，不是新一轮听写：begin() 会把计数清零，这里要
+        # 还回去。否则重开后仍没声音时计数又是 0，再次重开、再清零……每 2 秒丢一次
+        # 音频，永远到不了「麦克风始终没有声音」那条提示。用户重新按键才开始新一轮计数。
+        self._silent_retries = retries
+
+    def _remember_input_device(self) -> None:
+        """把自动选中的麦克风名字写回 settings.json。
+
+        评审指出的原缺口：自动选出的设备只进内存缓存，进程一退就丢，
+        下次启动还要把所有输入设备重新探一遍（实测 4 个设备 ~573ms），
+        而且用户永远不知道程序最后用的是哪台麦。按名字记而不是记索引：
+        PortAudio 的索引会随设备插拔漂移，名字相对稳定。
+        """
+        name = str(getattr(self.recorder, "auto_device_name", "") or "").strip()
+        if not name or name == "未知设备":
+            return
+        if str(self.settings.get("auto_input_device_name") or "") == name:
+            return
+        self.settings.set("auto_input_device_name", name)
+        self.settings.save()
+        log_note(f"记住可用输入设备：{name}")
 
     def _handle_mic_error(self, msg: str) -> None:
         """麦克风打不开时区分根因：权限未授权就主动弹授权框 + 打开设置，别只报错。"""
@@ -713,6 +774,7 @@ class Controller:
         note = getattr(self.recorder, "auto_device_note", "")
         if note:
             log_note(f"输入设备自检：{note}")
+        self._remember_input_device()
         suffix = f" · {device}" if device and device != "未知设备" else ""
         if note:
             suffix += " · 已自动切换麦克风"
@@ -784,9 +846,28 @@ class Controller:
             )
             self.session.sig_result.emit(result)
         except Exception as exc:
-            self.session.sig_error.emit(f"识别失败：{exc}")
+            self._recover_to_idle(f"识别失败：{type(exc).__name__}: {exc}")
+
+    def _recover_to_idle(self, message: str) -> None:
+        """识别 / 输出链路意外失败后的统一收尾：回到 idle 并提示用户。
+
+        begin() 与 toggle() 都要求 state == "idle" 才会动作。失败后如果不复位，
+        state 会一直停在 transcribing，快捷键从此按了没反应，只能重启应用。
+        先发 idle 让浮层收起，再发错误提示（浮层短暂显示后自动消失）。
+        """
+        log_note(message)
+        self.state = "idle"
+        self.session.sig_state.emit("idle", "")
+        self.session.sig_error.emit(message)
 
     def on_result(self, result):
+        try:
+            self._write_result(result)
+        except Exception as exc:
+            # 输出链路意外抛异常（例如剪贴板不可用）：和识别失败一样必须回到 idle
+            self._recover_to_idle(f"文字输出失败：{type(exc).__name__}: {exc}")
+
+    def _write_result(self, result):
         # 无论本次有没有识别到文字都必须清掉标记，否则「空结果」会把
         # 强制粘贴误留到下一次听写。
         force = self._force_paste
@@ -871,6 +952,28 @@ class AppSession:
         self.sig_mode = self.s.sig_mode
 
 
+def present_window(win, activate=None) -> None:
+    """把窗口真正带到用户眼前。
+
+    只调 show() 不够：窗口一旦被最小化过，show() 不会恢复它——Qt 里
+    isMinimized 仍为 True，isVisible 却是 True，界面上什么都看不到，
+    用户只会觉得「点了设置没反应」（本机实测复现）。
+    所以先 showNormal() 解除最小化；再 activateWindow() 争取前台，
+    否则 Windows 上新开的窗口可能落在用户刚才那个应用后面。
+    """
+    if activate is not None:
+        try:
+            activate()
+        except Exception:
+            pass
+    if win.isMinimized():
+        win.showNormal()
+    else:
+        win.show()
+    win.raise_()
+    win.activateWindow()
+
+
 def run_gui(settings: Settings) -> int:
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
@@ -916,23 +1019,43 @@ def run_gui(settings: Settings) -> int:
             pass
 
     make_accessory()
-    if not QSystemTrayIcon.isSystemTrayAvailable():
-        print(f"[{APP_NAME}] 警告：未检测到系统托盘/菜单栏，可通过设置窗口操作。", file=sys.stderr)
+    # 没有系统托盘时，本应用没有任何可见入口（它是纯托盘程序，没有主窗口）。
+    # 只打一行 stderr 用户根本看不到，进程会变成「看不见、也退不出」的后台幽灵，
+    # 设置自然也打不开。所以记下来，等窗口都建好后主动把设置窗口放到前台。
+    tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+    if not tray_available:
+        print(f"[{APP_NAME}] 警告：未检测到系统托盘/菜单栏，将直接打开设置窗口。",
+              file=sys.stderr)
 
     session = AppSession(settings)
     ctrl = Controller(session)
 
-    # 菜单栏（托盘）图标：白色 S（icon-menubar.png）。
-    # 注意：PySide6 的 QIcon 没有 setIsTemplate 方法（调用即 AttributeError 崩溃），
-    # 白色 PNG 在深色菜单栏上直接显示为白色，效果与系统模板图一致。
-    icon_path = resource_root() / "assets" / "icon-menubar.png"
-    pix = QPixmap(str(icon_path))
-    if pix.isNull():
-        pix = QPixmap(64, 64)
-        pix.fill(QColor("#FFFFFF"))
+    # 菜单栏（托盘）图标：两个平台的底色相反，不能共用一张图。
+    # macOS 菜单栏是深色/半透明，需要「白色模板图」（icon-menubar.png，
+    # 实测 99.7% 像素是纯白），在深色菜单栏上正好清晰；
+    # Windows 托盘默认浅色底，同一张白图会直接隐形——用户连托盘图标都
+    # 看不到，自然「点了设置没反应」。所以 Windows 改用带深色底的应用图标
+    # （.ico 自带 16/24/32/48/256 多尺寸，Qt 按 DPI 自选，缩小不糊）。
+    # 注意：PySide6 的 QIcon 没有 setIsTemplate 方法（调用即 AttributeError 崩溃）。
+    if sys.platform == "win32":
+        # 优先用与桌面快捷方式同一张圆角图（icon-windows.ico），托盘和 exe 图标
+        # 才是同一个样子；老仓库里可能只有 icon.ico（方角），退回它也不至于隐身。
+        _win_icon = resource_root() / "assets" / "icon-windows.ico"
+        if not _win_icon.exists():
+            _win_icon = resource_root() / "assets" / "icon.ico"
+        tray_icon = QIcon(str(_win_icon))
+        if tray_icon.isNull():
+            pix = QPixmap(64, 64)
+            pix.fill(QColor("#1F1E3E"))  # 兜底也别用纯白
+            tray_icon = QIcon(pix)
     else:
-        pix = pix.scaled(64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-    tray_icon = QIcon(pix)
+        pix = QPixmap(str(resource_root() / "assets" / "icon-menubar.png"))
+        if pix.isNull():
+            pix = QPixmap(64, 64)
+            pix.fill(QColor("#FFFFFF"))
+        else:
+            pix = pix.scaled(64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        tray_icon = QIcon(pix)
 
     overlay = RecordingOverlay(settings.get("theme", DEFAULT_THEME),
                                settings.get("overlay_style", "classic"),
@@ -1158,6 +1281,9 @@ def run_gui(settings: Settings) -> int:
     _settings_guard = _SettingsHotkeyGuard()
     settings_win.installEventFilter(_settings_guard)
 
+    def present(win) -> None:
+        present_window(win, activate_for_dialog)
+
     def on_command(cmd: str):
         if cmd == "toggle":
             ctrl.toggle()
@@ -1168,30 +1294,20 @@ def run_gui(settings: Settings) -> int:
         elif cmd == "ask":
             ctrl.begin("ask")
         elif cmd == "settings":
-            activate_for_dialog()
-            settings_win.show()
-            settings_win.raise_()
+            present(settings_win)
         elif cmd == "history":
-            activate_for_dialog()
             history_win.reload()
-            history_win.show()
-            history_win.raise_()
+            present(history_win)
         elif cmd == "summarize":
-            activate_for_dialog()
             summary_win.set_source(latest_text(), auto_run=True)
-            summary_win.show()
-            summary_win.raise_()
+            present(summary_win)
         elif cmd == "help":
-            activate_for_dialog()
-            quickstart.show()
-            quickstart.raise_()
+            present(quickstart)
         elif cmd == "hotkey_diag":
             show_hotkey_diag()
         elif cmd == "ax_guide":
-            activate_for_dialog()
             guide_win.refresh()
-            guide_win.show()
-            guide_win.raise_()
+            present(guide_win)
         elif cmd == "rebuild_hotkeys":
             rebuild_hotkeys("授权流程结束 / 定时自检后自动重建")
         elif cmd == "restore_front":
@@ -1327,6 +1443,38 @@ def run_gui(settings: Settings) -> int:
     tray.activated.connect(lambda reason: session.sig_command.emit("settings")
                            if reason == double_click else None)
     tray.show()
+
+    # 重复启动时把本窗口唤到前台：第二份进程写 wake.request，这里轮询到就
+    # 亮出设置窗口并回执，对方据此静默退出。没有这一步，用户再点一次图标
+    # 只会看到一个「已在运行」的提示框，还得自己去托盘里翻窗口。
+    wake_listener = WakeListener()
+
+    def _poll_wake() -> None:
+        if not wake_listener.poll():
+            return
+        present(settings_win)
+        wake_listener.accept()
+
+    _wake_timer = QTimer()
+    _wake_timer.setInterval(300)
+    _wake_timer.timeout.connect(_poll_wake)
+    _wake_timer.start()
+
+    # 无托盘：主动打开设置窗口，否则用户连「退出」都点不到。
+    # 延迟到事件循环启动后，保证窗口能正常显示与激活。
+    if not tray_available:
+        settings_win.setWindowTitle(
+            settings_win.windowTitle() + " · 未检测到托盘，关闭此窗口即退出")
+        # 关掉设置窗口就等于「退出」：否则关闭后进程还在后台跑，且再无入口。
+        class _QuitOnClose(QObject):
+            def eventFilter(self, obj, ev):
+                if ev.type() == QEvent.Close:
+                    QTimer.singleShot(0, lambda: session.sig_command.emit("quit"))
+                return False
+
+        _quit_on_close = _QuitOnClose()
+        settings_win.installEventFilter(_quit_on_close)
+        QTimer.singleShot(0, lambda: present(settings_win))
 
     # ------------------------------------------------------------ 启动检查
     # 模型准备完全自动化：装好第一次启动就在后台静默下载（失败重试 2 次，
@@ -1516,9 +1664,14 @@ def main(argv=None) -> int:
         return run_cli(settings, args.file)
     # 只给 GUI 加锁：自检 / 离线转写 / 命令行允许与常驻实例并存。
     if not _acquire_gui_instance_lock():
+        log_note("拒绝重复启动：已有 GUI 实例持有单实例锁", "instance.log")
+        # 先请已有实例把窗口亮出来。成功就静默退出——用户要的是「看到界面」，
+        # 不是「读一段说明」。失败（对端是老版本 / 另一个数据目录）才弹提示框。
+        if request_wake():
+            log_note("已唤醒运行中的实例，本次启动静默退出", "instance.log")
+            return 0
         # 不能静默退出——用户会以为「点了没反应」。明确告知已有实例，
         # 并提示构建副本（dist/）是常见的重复启动来源。
-        log_note("拒绝重复启动：已有 GUI 实例持有单实例锁", "instance.log")
         from PySide6.QtWidgets import QApplication, QMessageBox
         qapp = QApplication.instance() or QApplication(sys.argv)
         _install_hint = ("请只使用 /Applications 中的正式版；若刚覆盖安装过，"

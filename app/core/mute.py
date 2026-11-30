@@ -13,10 +13,13 @@ import ctypes
 import ctypes.util
 import datetime as _dt
 import struct
+import sys
 import threading
 
 from ..config import logs_dir
 
+# CoreAudio 只存在于 macOS；其他平台上 set_muted 的每个入口都必须是空操作。
+_IS_MAC = sys.platform == "darwin"
 _LIB = None
 _LOCK = threading.Lock()
 _SAVED: dict[int, bool] = {}  # device_id -> 静音前的原状态
@@ -97,7 +100,12 @@ def set_muted(mute: bool) -> None:
     """mute=True：静音默认输出（记住原状态）；mute=False：恢复原状态。
 
     幂等：重复 begin 不重复记存；未 begin 的 end 不做任何事。
+
+    非 macOS 平台直接返回：没有 CoreAudio，也没有可静音的系统输出接口。
+    （Windows 上此前每次结束听写都会走到这里，加载失败后往 mute.log 写一条异常。）
     """
+    if not _IS_MAC:
+        return
     with _LOCK:
         try:
             lib = _coreaudio()

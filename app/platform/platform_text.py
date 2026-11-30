@@ -66,9 +66,20 @@ def paste_text() -> str:
 
 
 def default_hotkey_hint() -> str:
-    """设置窗口/引导里展示的默认快捷键示例。"""
+    """设置窗口/引导里展示的默认快捷键示例。
+
+    直接由 DEFAULT_SETTINGS 推导，避免默认值改了而提示文案没改
+    （Windows 早期默认是单键 Alt，改成 Ctrl+Alt+空格 后这里必须同步）。
+    """
+    try:
+        from ..config import DEFAULT_SETTINGS  # 延迟导入，避免启动期循环依赖
+        combo = DEFAULT_SETTINGS.get("hotkey_dictate", "")
+    except Exception:
+        combo = ""
+    if combo:
+        return combo_text(combo)
     # macOS 用带空格的原始写法，与历史提示文案逐字一致
-    return "⌘ + Shift + 空格" if IS_MAC else "Alt"
+    return "⌘ + Shift + 空格" if IS_MAC else "Ctrl + Alt + 空格"
 
 
 # ---- 权限文案 -------------------------------------------------------------
