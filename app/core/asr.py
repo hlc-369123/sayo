@@ -32,6 +32,70 @@ CJK_RE = re.compile(r"[\u3400-\u9fff]")
 # 成串的假名（≥3 字）保留，那是用户真的在说日语/韩语。
 KANA_RE = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]+")
 
+# ---------------------------------------------------------------- 噪声幻觉词
+# SenseVoice 在「只有呼吸 / 叹气 / 键盘敲击 / 空调噪声」的输入上不会返回空串，
+# 而是固定吐一个高频词。本机实测（int8 权重，sensitivity=high）：
+#   一次换气 1.2s          → "Yeah."
+#   两次换气 2.2s          → "The."
+#   一次叹气 1.5s          → "The."
+#   键盘敲击 1.0s          → "The."
+# 这些输入的有效帧占比(active_ratio)只有 0.20~0.36，而真实语音为 0.58~0.79，
+# 所以「结果恰好是这个词」+「音频证据弱」同时成立时才丢弃，避免误杀用户
+# 真的只说了一个英文单词的场合。
+HALLUCINATION_WORDS = frozenset({
+    # 英文：单字/短语，SenseVoice 的常见「开口音」
+    # 注意这里是 normalize_for_match() 之后的形式（小写、无空格），
+    # 所以 "thank you" 要写成 "thankyou"。
+    "the", "a", "an", "and", "i", "you", "yeah", "yes", "no", "oh", "hi",
+    "um", "uh", "so", "well", "it", "is", "that", "this", "thankyou",
+    "thanks", "bye", "ok", "okay", "hmm", "mm",
+    # 中文：语气词与视频字幕尾巴（后者是 Whisper/SenseVoice 语料残留）
+    "嗯", "呃", "啊", "哦", "唉", "噢", "嗯嗯", "谢谢", "谢谢观看",
+    "谢谢大家", "字幕", "字幕由", "请不吝点赞", "订阅", "转发", "打赏",
+})
+
+# 归一化：只留字母/数字/汉字，去掉标点与空白，用于和词表精确比对
+_WORD_NORM_RE = re.compile(r"[^0-9a-z\u3400-\u9fff]+")
+
+
+def normalize_for_match(text: str) -> str:
+    """把识别结果压成用于词表比对的形式（小写、去标点空白）。"""
+    return _WORD_NORM_RE.sub("", (text or "").lower())
+
+
+def looks_like_hallucination(text: str, *, active_ratio: float | None = None,
+                             duration_s: float | None = None) -> bool:
+    """判断这条结果是不是「模型在静音/噪声上编出来的」。
+
+    必须同时满足两条，宁可漏杀也不误杀：
+    1. 归一化后**完全等于**某个幻觉词（不是包含——「我想听 the 这首歌」不受影响）
+    2. 音频证据弱：有效帧占比 < 0.45
+
+    0.45 这条线是实测标出来的：真实语音 active_ratio ≥ 0.58，呼吸/敲键盘
+    ≤ 0.36，中间留了足够余量。**不再把「时长短」单独作为判据**——真的只说
+    一个「OK」也就 0.5 秒左右，有效帧占比却接近 1，用时长去杀会误伤。
+    active_ratio 未知时才退回「时长很短」这条弱判据。
+    """
+    norm = normalize_for_match(text)
+    if not norm or norm not in HALLUCINATION_WORDS:
+        return False
+    if active_ratio is None:
+        return duration_s is not None and duration_s < 0.8
+    return active_ratio < 0.45
+
+
+def is_meaningless(text: str) -> bool:
+    """结果只有标点/空白（例如单蹦一个「。」），没有任何实义字符。"""
+    return bool((text or "").strip()) and not normalize_for_match(text)
+
+
+def is_noise_result(text: str, *, active_ratio: float | None = None,
+                    duration_s: float | None = None) -> bool:
+    """这条结果是否应当被丢弃：纯标点，或证据弱的幻觉词。"""
+    return (is_meaningless(text)
+            or looks_like_hallucination(text, active_ratio=active_ratio,
+                                        duration_s=duration_s))
+
 LANG_TAG_MAP = {
     "zh": "zh", "en": "en", "yue": "yue", "ja": "ja", "ko": "ko",
 }
@@ -445,6 +509,11 @@ class ASREngine:
         tail = np.zeros(int(SAMPLE_RATE * 0.45), dtype=np.float32)
         text = self._decode(np.concatenate([clean, tail]), hotwords)
         text = _strip_spurious_periods(text)
+        # 静音/噪声上模型会固定吐 The./Yeah. 这类词；实时预览是最先暴露的地方，
+        # 不过滤的话浮层会先闪一个英文词，再被后续语音改掉，看起来像「乱跳」。
+        if is_noise_result(text, active_ratio=info.active_ratio,
+                           duration_s=samples.size / SAMPLE_RATE):
+            text = ""
         return ASRResult(
             text=text, language=detect_language(text), segments=1,
             elapsed_ms=int((time.time() - t0) * 1000), model=self.model_name,
@@ -500,6 +569,11 @@ class ASREngine:
             raw = self._decode(np.concatenate([head, speech, tail]), hotwords)
             # 单句解码极少出现散点句号；仍做兜底，避免个别碎片被切出多余标点
             raw = _strip_spurious_periods(raw)
+            # 只有呼吸/键盘声时同样会吐 The.：终稿也必须过滤，否则会把一个
+            # 英文单词写进用户的输入框、并占掉一次历史记录。
+            if is_noise_result(raw, active_ratio=info.active_ratio,
+                               duration_s=samples.size / SAMPLE_RATE):
+                raw = ""
             return ASRResult(
                 text=raw,
                 language=detect_language(raw),
@@ -535,6 +609,9 @@ class ASREngine:
         # 止血：剥离 SenseVoice 在单切片内部撒的散点句号（「短语。短语。」），
         # 仅保留末次句末标点，避免规则 / LLM 拿到一堆被句号切碎的碎片。
         raw = _strip_spurious_periods(raw)
+        if is_noise_result(raw, active_ratio=info.active_ratio,
+                           duration_s=samples.size / SAMPLE_RATE):
+            raw = ""
         return ASRResult(
             text=raw,
             language=detect_language(raw),

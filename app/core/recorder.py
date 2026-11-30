@@ -34,6 +34,12 @@ _PROBE_ALIVE = 0.0003      # 设备探测：真实麦克风底噪的下限
 _HEALTHY_RATIO = 0.6       # 有效块占比 ≥ 此值才算可用输入设备
 _CACHE_TTL = 120.0         # 探测结果缓存秒数；设备列表变化会立即失效
 _PROBE_LOCK = threading.Lock()
+# 「跟随系统默认」在 PortAudio 里的别名：都指向同一个默认设备。默认收不到声音时
+# 把它们当备用设备换过去，等于没换。
+_DEFAULT_ALIASES = frozenset({
+    "microsoft sound mapper - input",  # Windows MME 映射器
+    "primary sound capture driver",    # Windows DirectSound 主捕获设备
+})
 
 
 def probe_input_device(index: int, seconds: float = _PROBE_SECONDS) -> float | None:
@@ -86,6 +92,9 @@ class RecorderError(RuntimeError):
 class Recorder:
     # 类级缓存：signature -> (探测时间, 应选设备索引或 None, 说明文案)
     _device_cache: dict[str, tuple[float, int | None, str]] = {}
+    # 最近一次自检选中的可用设备名。按名字记：PortAudio 的设备索引会随设备增减变化，
+    # 设备列表一变缓存就对不上，这时靠名字把它找回来，而不是直接掉回系统默认。
+    _last_good_name: str | None = None
 
     def __init__(self, settings: dict, on_level=None, on_auto_stop=None, on_audio=None,
                  on_silent_stream=None):
@@ -112,6 +121,13 @@ class Recorder:
         self._block_rms: list[float] = []
         self._silent_checked = False
         self.auto_device_note = ""  # 自动绕开坏设备时的说明，供状态栏/日志使用
+        # 自动选中的设备名：由 Controller 写回 settings.json，
+        # 下次启动不必重新把每台设备都探一遍（实测 4 个输入设备 ~573ms）。
+        self.auto_device_name = ""
+        if not Recorder._last_good_name:
+            saved = str(settings.get("auto_input_device_name") or "").strip()
+            if saved:
+                Recorder._last_good_name = saved
         # ---- 无死锁停流状态 --------------------------------------------
         # macOS 上直接调 stream.stop()/Pa_StopStream 会与 CoreAudio IO 线程
         # 的 startStopCallback 互锁（PortAudio #1174）。正确顺序是：让音频
@@ -184,8 +200,13 @@ class Recorder:
             return "unknown"
 
     @staticmethod
-    def _input_candidates(default_idx: int | None) -> list[tuple[int, str]]:
-        """候选输入设备，内置麦克风优先（探测到健康设备即可提前结束）。"""
+    def _input_candidates(default_idx: int | None,
+                          preferred: str | None = None) -> list[tuple[int, str]]:
+        """候选输入设备：上次自检可用的设备最优先，其余内置麦克风优先。
+
+        preferred 放在最前，是为了让「默认设备又坏了」的情况一次命中：
+        否则每次都要把内置麦之后那堆虚拟设备重新探一遍（实测 ~573ms）。
+        """
         try:
             import sounddevice as sd
         except Exception:
@@ -195,16 +216,20 @@ class Recorder:
             if d.get("max_input_channels", 0) <= 0 or i == default_idx:
                 continue
             name = str(d.get("name", ""))
+            if name.lower() in _DEFAULT_ALIASES:
+                continue  # 系统默认的别名：换过去等于没换
             low = name.lower()
             builtin = any(k in low for k in
                           ("built-in", "内建", "内置", "麦克风", "microphone", "macbook"))
-            out.append((0 if builtin else 1, i, name))
-        out.sort(key=lambda t: (t[0], t[1]))
-        return [(i, name) for _, i, name in out]
+            out.append((0 if preferred and name == preferred else 1,
+                        0 if builtin else 1, i, name))
+        out.sort(key=lambda t: (t[0], t[1], t[2]))
+        return [(i, name) for _, _b, i, name in out]
 
     @classmethod
     def invalidate_device_cache(cls) -> None:
         cls._device_cache.clear()
+        cls._last_good_name = None
 
     @classmethod
     def shares_output_device(cls) -> bool:
@@ -219,6 +244,59 @@ class Recorder:
                     str(sd.query_devices(kind="output").get("name", "")))
         except Exception:
             return False
+
+    @classmethod
+    def _remembered_name(cls) -> str | None:
+        """上次自检确认可用的设备名（可能来自上一进程写下的设置）。"""
+        return cls._last_good_name or None
+
+    def _remember_chosen(self, index: int | None) -> None:
+        """记下这次实际选中的设备名，供 Controller 落盘与下次启动复用。"""
+        if index is None:
+            self.auto_device_name = ""
+            return
+        self.auto_device_name = (Recorder._last_good_name
+                                 or self._device_name(index) or "")
+
+    @classmethod
+    def _last_good_device(cls) -> tuple[int | None, str]:
+        """按名字找回上次自检选中的可用设备；现在没有这个设备就跟随系统默认。"""
+        name = cls._last_good_name
+        if not name:
+            return None, ""
+        try:
+            import sounddevice as sd
+            for i, d in enumerate(sd.query_devices()):
+                if d.get("max_input_channels", 0) > 0 and str(d.get("name", "")) == name:
+                    return i, f"沿用上次可用的输入设备「{name}」"
+        except Exception:
+            pass
+        return None, ""
+
+    def _other_input_devices(self, failed: int | None) -> list[int]:
+        """首选设备打不开时的候选顺序：内置麦克风优先（见 _input_candidates），不含 failed。"""
+        try:
+            import sounddevice as sd
+            try:
+                default_idx = int(sd.default.device[0])
+            except Exception:
+                default_idx = None
+            return [idx for idx, _name in
+                    self._input_candidates(default_idx, self._remembered_name())
+                    if idx != failed]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _device_name(index: int | None) -> str:
+        """设备索引对应的名称；None 是系统默认。"""
+        try:
+            import sounddevice as sd
+            info = (sd.query_devices(kind="input") if index is None
+                    else sd.query_devices(device=index))
+            return str(info.get("name", "")) if info else "未知设备"
+        except Exception:
+            return "未知设备"
 
     def auto_input_device(self, *, blocking: bool = True) -> tuple[int | None, str]:
         """系统默认输入断流时，自动挑一个健康的输入设备。
@@ -235,14 +313,22 @@ class Recorder:
         cached = Recorder._device_cache.get(sig)
         fresh = cached and time.time() - cached[0] < _CACHE_TTL
         if fresh:
+            self._remember_chosen(cached[1])
             return cached[1], cached[2]
         if not blocking:
-            # 录音路径零等待：有旧缓存就沿用，没有就跟随系统默认。
-            # 缓存的陈旧只影响「选哪个设备」这一次，输入流假死仍有
-            # _looks_silent 报警 + restart_recording 强制重探兜底。
-            return (cached[1] if cached else None), (cached[2] if cached else "")
+            # 录音路径零等待：有旧缓存就沿用；没有（设备列表刚变）就按名字找回上次
+            # 自检选中的可用设备。都没有才跟随系统默认，输入流假死仍有 _looks_silent
+            # 报警 + restart_recording 强制重探兜底。
+            if cached:
+                self._remember_chosen(cached[1])
+                return cached[1], cached[2]
+            idx, note = self._last_good_device()
+            self._remember_chosen(idx)
+            return idx, note
         if not _PROBE_LOCK.acquire(blocking=False):
-            return (cached[1] if cached else None), (cached[2] if cached else "")
+            idx = cached[1] if cached else None
+            self._remember_chosen(idx)
+            return idx, (cached[2] if cached else "")
         try:
             import sounddevice as sd
             try:
@@ -260,14 +346,17 @@ class Recorder:
             if score is not None and score >= _HEALTHY_RATIO:
                 pass  # 默认设备健康，继续跟随系统
             else:
-                for idx, name in self._input_candidates(default_idx):
+                for idx, name in self._input_candidates(
+                        default_idx, self._remembered_name()):
                     s = probe_input_device(idx)
                     if s is not None and s >= _HEALTHY_RATIO:
                         chosen, note = idx, (
                             f"系统默认输入「{default_name}」收不到声音，"
                             f"已自动切换到「{name}」")
+                        Recorder._last_good_name = name
                         break
             Recorder._device_cache[sig] = (time.time(), chosen, note)
+            self._remember_chosen(chosen)
             return chosen, note
         except Exception:
             Recorder._device_cache[sig] = (time.time(), None, "")
@@ -311,6 +400,9 @@ class Recorder:
             # 只有断流自动重试（缓存已清空）才 force_probe 做一次同步探测。
             device, self.auto_device_note = self.auto_input_device(
                 blocking=force_probe)
+            auto_chosen = device is not None
+        else:
+            auto_chosen = False
         self._chunks = []
         self._started_at = time.time()
         self._last_voice_at = self._started_at
@@ -331,36 +423,55 @@ class Recorder:
         def _finished_for_session():
             return self._on_stream_finished(inactive_event=inactive_event)
 
-        try:
-            self._stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="float32",
+        def _open(dev):
+            stream = sd.InputStream(
+                samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="float32",
                 blocksize=int(SAMPLE_RATE * 0.05),  # 50ms
-                device=device,
-                callback=_callback_for_session,
-                finished_callback=_finished_for_session,
-            )
-            self._stream.start()
+                device=dev, callback=_callback_for_session,
+                finished_callback=_finished_for_session)
+            stream.start()
+            return stream
+
+        first = device
+        try:
+            self._stream = _open(first)
         except Exception as exc:
-            if device is not None:
-                # 指定的输入设备不可用（被拔出/被占用）：自动回退系统默认，不中断听写
+            if first is None:
+                self._recording = False
+                raise RecorderError(
+                    f"麦克风打开失败：{exc}（请检查麦克风权限与输入设备）") from exc
+            # 首选设备不可用（被拔出/被占用），不中断听写：
+            # · 自动选出来的备用设备打不开——典型是多开了一个实例，独占的内核流被
+            #   占用。这时不能悄悄掉回系统默认，默认可能正是刚被判「收不到声音」的
+            #   那个；先把其余候选试一遍，全部失败才回退默认。
+            # · 设置里手动指定的设备打不开：维持原行为，直接回退系统默认，不擅自换别的麦。
+            # 无论走哪条路都留下说明（Controller 会写进 runtime.log 并显示在状态栏）。
+            stream, picked, last_exc = None, None, exc
+            if auto_chosen:
+                for idx in self._other_input_devices(first):
+                    try:
+                        stream = _open(idx)
+                        picked = idx
+                        break
+                    except Exception as exc2:
+                        last_exc = exc2
+            if stream is None:
                 try:
-                    self._stream = sd.InputStream(
-                        samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="float32",
-                        blocksize=int(SAMPLE_RATE * 0.05), device=None,
-                        callback=_callback_for_session,
-                        finished_callback=_finished_for_session)
-                    self._stream.start()
-                    device = None
+                    stream = _open(None)
                 except Exception as exc2:
                     self._recording = False
                     raise RecorderError(
                         f"麦克风打开失败：{exc2}（请检查麦克风权限与输入设备）") from exc2
-            else:
-                self._recording = False
-                raise RecorderError(
-                    f"麦克风打开失败：{exc}（请检查麦克风权限与输入设备）") from exc
+            self._stream = stream
+            device = picked
+            self.auto_device_note = (
+                f"输入设备「{self._device_name(first)}」打不开（{last_exc}），"
+                + (f"已改用「{self._device_name(picked)}」" if picked is not None
+                   else "其余候选也打不开，已回退系统默认"))
+            if picked is not None:
+                # 记进缓存：本次听写之后的录音直接用它，不必每次都重试一遍
+                Recorder._device_cache[self._device_signature()] = (
+                    time.time(), picked, self.auto_device_note)
         # 显示实际打开的设备名（指定设备/回退后都可能不同于系统默认）
         try:
             info = sd.query_devices(device=self._stream.device)

@@ -24,9 +24,14 @@ if ($PY) {
 Write-Host "=== 2/5 图标与模型完整性 ==="
 $env:QT_QPA_PLATFORM = "offscreen"
 & $PY scripts/make_icon.py
-# CI 机器上没有语音模型，用 SAYO_SKIP_MODEL_CHECK=1 跳过这一步
+# 安装包刻意不捆语音模型（首启由 app/core/model_bootstrap.py 后台下载并校验），
+# 所以构建机上 models/ 不全属于正常情况：这里只把结果打出来，不作为失败条件。
+# 要真正校验「断网也能跑」，请在装好模型的机器上跑 verify_offline.py。
 if ($env:SAYO_SKIP_MODEL_CHECK -ne "1") {
-  & $PY scripts/verify_offline.py --check-models
+  # --expect-unbundled：安装包刻意不带模型，缺失是设计如此；不加这个开关会把
+  # 正常构建误判成「未通过 · 请勿发布该安装包」。
+  & $PY scripts/verify_offline.py --check-models --expect-unbundled
+  Write-Host "（提示：模型不随安装包分发，首启自动下载；是否可用以首启下载结果为准）"
 }
 
 Write-Host "=== 3/5 单元测试 ==="
