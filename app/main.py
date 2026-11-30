@@ -117,6 +117,38 @@ def log_note(message: str, filename: str = "runtime.log") -> None:
 # ------------------------------------------------------------------ 单实例锁
 # 保活文件描述符：一旦被 GC 关闭，flock 立刻释放，锁就形同虚设。
 _INSTANCE_LOCK_FD: int | None = None
+# Windows 没有 flock：改用内核命名互斥量。同理，句柄必须一直持有到进程退出。
+_INSTANCE_MUTEX_HANDLE: int | None = None
+_INSTANCE_MUTEX_NAME = "Local\\sayo.gui.instance"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _acquire_gui_instance_lock_win() -> bool:
+    """Windows 分支：内核命名互斥量，语义与 flock 一致。
+
+    Local\\ 前缀把互斥量限定在当前登录会话：同一用户再点一次图标会被拦下，
+    别的用户 / 会话里的实例互不影响。进程退出（含崩溃）时内核自动回收，
+    不留过期锁。异常处理与 POSIX 分支相同：一律 fail-open（放行）。
+    """
+    global _INSTANCE_MUTEX_HANDLE
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.CreateMutexW(None, 0, _INSTANCE_MUTEX_NAME)
+        if not handle:
+            raise OSError(f"CreateMutexW 失败，错误码 {ctypes.get_last_error()}")
+        if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)  # 已有实例持有：自己这份句柄不必留
+            return False
+        _INSTANCE_MUTEX_HANDLE = handle
+        return True
+    except Exception as exc:
+        log_note(f"单实例锁初始化失败（已放行）：{type(exc).__name__}: {exc}")
+        return True
 
 
 def _acquire_gui_instance_lock() -> bool:
@@ -129,14 +161,17 @@ def _acquire_gui_instance_lock() -> bool:
 
     用 flock 而非 pidfile：锁由内核持有，进程退出（含崩溃）自动释放，
     不会留下过期锁文件把后续正常启动挡在门外。
+    Windows 没有 flock，改用内核命名互斥量（_acquire_gui_instance_lock_win）。
     --self-check / --file / --cli 不走 GUI 分支，不受此锁影响。
 
     任何异常一律 fail-open（放行）：宁可退化成多实例，也绝不让应用起不来。
     """
+    if sys.platform == "win32":
+        return _acquire_gui_instance_lock_win()
     global _INSTANCE_LOCK_FD
     import os
     try:
-        import fcntl  # macOS / Linux；Windows 无此模块
+        import fcntl  # macOS / Linux
     except ImportError:
         return True
     try:
