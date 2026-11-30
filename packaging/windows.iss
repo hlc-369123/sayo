@@ -37,7 +37,12 @@ UsePreviousAppDir=yes
 SetupLogging=yes
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+; 语言包随仓库走，不再依赖 compiler\Languages —— 手动安装的 Inno Setup 才有那个目录，
+; CI 里 `choco install innosetup` 装出来的编译器没有 Languages 文件夹，会在这一行
+; 直接报 "Couldn't open include file ... ChineseSimplified.isl" 让整个构建失败。
+; 用 SourcePath 拼绝对路径：无论从哪个工作目录调用 ISCC 都能找到。
+#define ZH_ISL AddBackslash(SourcePath) + "ChineseSimplified.isl"
+Name: "chinesesimplified"; MessagesFile: "{#ZH_ISL}"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [InstallDelete]
