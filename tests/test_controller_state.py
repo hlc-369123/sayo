@@ -177,3 +177,44 @@ def test_push_to_talk_takes_effect_after_save(rig):
     assert ctrl.push_to_talk is False
     dictate.on_press()
     assert commands == ["begin", "stop", "toggle"], "回到「按一下开始、再按一下结束」"
+
+
+# ---------------------------------------------------------------- 静音流自动重试只做一次
+def test_silent_stream_restarts_once_then_stops_with_reason(rig):
+    """麦克风一直没声：第一次报警重开一次，第二次必须明确报错并停下。
+
+    旧实现 restart_recording() → begin() 会把重试计数清零，于是每 1.5 秒的报警都算
+    「第一次」，已录音频被反复丢弃，永远到不了「麦克风始终没有声音」那条提示。
+    """
+    ctrl, recorder = rig.ctrl, rig.recorder
+    commands, errors = _spy(ctrl, "sig_command"), _spy(ctrl, "sig_error")
+    ctrl.toggle()                                # 用户按键，流打开成功
+    assert recorder.starts == 1
+
+    ctrl._on_silent_stream("fake-mic")           # 1.5 s 后仍是静音
+    assert commands[-1] == "restart_recording"
+    assert "正在自动切换输入设备" in errors[-1]
+    ctrl.restart_recording()                     # on_command 收到信号后的处理
+    assert ctrl.state == "recording" and recorder.starts == 2
+
+    ctrl._on_silent_stream("fake-mic")           # 重开后还是静音：不能再重开
+    assert commands[-1] == "stop", "第二次报警必须停下，不能继续无限重开"
+    assert "麦克风始终没有声音" in errors[-1]
+    assert recorder.starts == 2
+
+
+def test_new_dictation_gets_a_fresh_retry_budget(rig):
+    """重试机会按「一次听写」计：用户重新按键开始新一轮，又允许自动重试一次。"""
+    ctrl = rig.ctrl
+    _spy(ctrl, "sig_error")
+    ctrl.toggle()
+    ctrl._on_silent_stream("fake-mic")
+    ctrl.restart_recording()
+    ctrl._on_silent_stream("fake-mic")
+    assert ctrl._silent_retries == 1
+
+    ctrl.state = "idle"                          # stop 之后识别结束，回到 idle
+    ctrl.toggle()                                # 用户再按一次：新的一轮听写
+    assert ctrl.state == "recording" and ctrl._silent_retries == 0
+    ctrl._on_silent_stream("fake-mic")
+    assert ctrl._silent_retries == 1

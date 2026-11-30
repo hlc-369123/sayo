@@ -684,7 +684,12 @@ class Controller:
         Recorder.invalidate_device_cache()  # 重听一次，别继续沿用坏设备
         self._force_probe_next = True  # 这次允许同步探测（重试值得等 0.5s，找健康设备）
         self.state = "idle"
+        retries = self._silent_retries
         self.begin()
+        # 这是同一次听写里的自动重试，不是新一轮听写：begin() 会把计数清零，这里要
+        # 还回去。否则重开后仍没声音时计数又是 0，再次重开、再清零……每 2 秒丢一次
+        # 音频，永远到不了「麦克风始终没有声音」那条提示。用户重新按键才开始新一轮计数。
+        self._silent_retries = retries
 
     def _handle_mic_error(self, msg: str) -> None:
         """麦克风打不开时区分根因：权限未授权就主动弹授权框 + 打开设置，别只报错。"""
