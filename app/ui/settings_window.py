@@ -1,6 +1,8 @@
 """设置窗口：快捷键、识别参数、润色规则、个人词典、权限、离线状态。"""
 from __future__ import annotations
 
+import threading
+
 from PySide6.QtCore import Qt, Signal, Slot, QObject, QThread
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
@@ -204,6 +206,7 @@ class SettingsWindow(QWidget):
     theme_previewed = Signal(str)  # 下拉框切换时实时预览主题（浮层 + 本窗口）
     overlay_style_previewed = Signal(str)  # 浮层样式切换时实时预览（classic/pill）
     models_ready = Signal()  # 语音模型下载完成，主程序切换到用户模型目录
+    remote_tested = Signal(bool, str)  # 外部大模型「测试连接」的结果（后台线程 → 界面）
 
     def __init__(self, settings, storage, pipeline=None):
         super().__init__()
@@ -572,7 +575,7 @@ class SettingsWindow(QWidget):
         fl.addRow("翻译模式目标语言", self.ed_target)
         v.addWidget(box2)
 
-        box3, bl = self._card("智能整理与本地大模型（GGUF，完全本机推理）")
+        box3, bl = self._card("智能整理与大模型")
         # 全部用 QVBoxLayout 全宽纵排：QFormLayout 对「自动换行的多行标签」行高
         # 计算不准，会出现「字叠字」；复选框长文案单行也会被右缘裁掉。
         bl.setSpacing(8)
@@ -588,22 +591,33 @@ class SettingsWindow(QWidget):
         bl.addWidget(self.ck_organize)
         organize_hint = QLabel(
             "只去口头禅和改口，保留全部内容不做摘要删减；输出明显变短会自动重试或回退。"
-            "开启后每次口述都会等本机模型整理完才出字。")
+            "开启后每次口述都会等大模型整理完才出字。")
         organize_hint.setWordWrap(True)
         organize_hint.setAlignment(Qt.AlignVCenter)
         organize_hint.setStyleSheet("color:#8A94A8; padding-left:26px;")
         bl.addWidget(organize_hint)
-        status_title = QLabel("整理状态")
-        status_title.setAlignment(Qt.AlignVCenter)
-        status_title.setStyleSheet("color:#8A94A8;")
-        bl.addWidget(status_title)
-        self.lb_llm_status = QLabel()
-        self.lb_llm_status.setWordWrap(True)
-        self.lb_llm_status.setAlignment(Qt.AlignVCenter)
-        bl.addWidget(self.lb_llm_status)
+
+        # ---- 大模型来源：本机模型（完全离线）/ 外部大模型（需联网），选哪个就只显示哪一组 ----
+        src_row = QHBoxLayout()
+        src_label = QLabel("大模型来源")
+        src_label.setAlignment(Qt.AlignVCenter)
+        self.cb_llm_backend = QComboBox()
+        self.cb_llm_backend.addItem("本机模型（GGUF，完全离线）", "local")
+        self.cb_llm_backend.addItem("外部大模型（需联网，兼容 chat/completions 接口）", "remote")
+        self.cb_llm_backend.setCurrentIndex(
+            max(0, self.cb_llm_backend.findData(str(self.settings.get("llm_backend", "local")))))
+        self.cb_llm_backend.currentIndexChanged.connect(lambda _i: self._show_llm_backend())
+        src_row.addWidget(src_label)
+        src_row.addWidget(self.cb_llm_backend, 1)
+        bl.addLayout(src_row)
+
+        self.fr_llm_local = QFrame()
+        local_lay = QVBoxLayout(self.fr_llm_local)
+        local_lay.setContentsMargins(0, 0, 0, 0)
+        local_lay.setSpacing(8)
         self.ck_llm = QCheckBox("启用本地 LLM（深度改写 / 翻译 / 问答 / 一键总结）")
         self.ck_llm.setChecked(bool(self.settings.get("llm_enabled", False)))
-        bl.addWidget(self.ck_llm)
+        local_lay.addWidget(self.ck_llm)
         model_row = QHBoxLayout()
         model_label = QLabel("模型文件")
         model_label.setAlignment(Qt.AlignVCenter)
@@ -613,7 +627,60 @@ class SettingsWindow(QWidget):
         btn_browse.clicked.connect(self._browse_llm)
         model_row.addWidget(self.ed_llm_path, 1)
         model_row.addWidget(btn_browse)
-        bl.addLayout(model_row)
+        local_lay.addLayout(model_row)
+        bl.addWidget(self.fr_llm_local)
+
+        self.fr_llm_remote = QFrame()
+        remote_lay = QVBoxLayout(self.fr_llm_remote)
+        remote_lay.setContentsMargins(0, 0, 0, 0)
+        remote_lay.setSpacing(8)
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        self._tune_form(form)
+        self.ed_remote_url = QLineEdit(self.settings.get("remote_base_url", ""))
+        self.ed_remote_url.setPlaceholderText("填到 v1 这一级即可，程序会自动拼接 /chat/completions")
+        self.ed_remote_key = QLineEdit(self.settings.get("remote_api_key", ""))
+        self.ed_remote_key.setEchoMode(QLineEdit.Password)
+        self.ed_remote_model = QLineEdit(self.settings.get("remote_model", ""))
+        self.sp_remote_timeout = QSpinBox()
+        self.sp_remote_timeout.setRange(3, 180)
+        self.sp_remote_timeout.setSuffix(" 秒")
+        try:
+            self.sp_remote_timeout.setValue(int(self.settings.get("remote_timeout_s", 30) or 30))
+        except (TypeError, ValueError):
+            self.sp_remote_timeout.setValue(30)
+        form.addRow("接口地址", self.ed_remote_url)
+        form.addRow("API Key", self.ed_remote_key)
+        form.addRow("模型名称", self.ed_remote_model)
+        form.addRow("最长等待", self.sp_remote_timeout)
+        remote_lay.addLayout(form)
+        test_row = QHBoxLayout()
+        self.btn_remote_test = QPushButton("测试连接")
+        self.btn_remote_test.clicked.connect(self._test_remote)
+        self.lb_remote_test = QLabel("")
+        self.lb_remote_test.setWordWrap(True)
+        test_row.addWidget(self.btn_remote_test)
+        test_row.addWidget(self.lb_remote_test, 1)
+        remote_lay.addLayout(test_row)
+        remote_hint = QLabel(
+            "启用后，整理 / 语音编辑问答 / 翻译 / 一键总结会把识别后的文字发送到你填写的服务；"
+            "音频始终只在本机处理，不会上传。API Key 明文保存在本机配置文件里。")
+        remote_hint.setWordWrap(True)
+        remote_hint.setAlignment(Qt.AlignVCenter)
+        remote_hint.setStyleSheet("color:#8A94A8;")
+        remote_lay.addWidget(remote_hint)
+        bl.addWidget(self.fr_llm_remote)
+        self._show_llm_backend()
+
+        status_title = QLabel("整理状态")
+        status_title.setAlignment(Qt.AlignVCenter)
+        status_title.setStyleSheet("color:#8A94A8;")
+        bl.addWidget(status_title)
+        self.lb_llm_status = QLabel()
+        self.lb_llm_status.setWordWrap(True)
+        self.lb_llm_status.setAlignment(Qt.AlignVCenter)
+        bl.addWidget(self.lb_llm_status)
+        self.remote_tested.connect(self._on_remote_tested)
         v.addWidget(box3)
         v.addStretch(1)
         self.tabs.addTab(self._scrollable(w), "润色")
@@ -622,12 +689,48 @@ class SettingsWindow(QWidget):
     def _refresh_llm_status(self) -> None:
         """显示整理模型的真实就绪状态与放置路径提示。"""
         try:
-            from ..core.llm import LocalTextEngine
+            from ..core.pipeline import make_text_engine
             engine = (self.pipeline.llm if self.pipeline is not None
-                      else LocalTextEngine(self.settings.data))
+                      else make_text_engine(self.settings.data))
             self.lb_llm_status.setText(engine.status())
         except Exception as exc:  # 状态展示永不阻塞设置窗口
             self.lb_llm_status.setText(f"状态获取失败：{exc}")
+
+    # ---------------------------------------------------------------- 大模型来源
+    def _show_llm_backend(self) -> None:
+        """「大模型来源」切换时，只显示对应那一组设置。"""
+        remote = self.cb_llm_backend.currentData() == "remote"
+        self.fr_llm_local.setVisible(not remote)
+        self.fr_llm_remote.setVisible(remote)
+
+    def _remote_form(self) -> dict:
+        """外部大模型表单里的当前内容（去掉首尾空白）。"""
+        return {
+            "remote_base_url": self.ed_remote_url.text().strip(),
+            "remote_api_key": self.ed_remote_key.text().strip(),
+            "remote_model": self.ed_remote_model.text().strip(),
+            "remote_timeout_s": int(self.sp_remote_timeout.value()),
+        }
+
+    def _test_remote(self) -> None:
+        """用表单里当前填的内容（不必先保存）发一条极短的请求；结果回来前按钮置灰。"""
+        data = dict(self.settings.data)
+        data.update(self._remote_form())
+        self.btn_remote_test.setEnabled(False)
+        self.lb_remote_test.setStyleSheet("")
+        self.lb_remote_test.setText("正在连接…")
+        threading.Thread(target=self._remote_test_work, args=(data,), daemon=True).start()
+
+    def _remote_test_work(self, data: dict) -> None:
+        from ..core.remote_llm import RemoteTextEngine
+        ok, msg, _secs = RemoteTextEngine(data).ping()
+        self.remote_tested.emit(ok, msg)
+
+    def _on_remote_tested(self, ok: bool, msg: str) -> None:
+        # 请求在后台线程里发；Qt 控件只能由 GUI 线程更新，跨线程信号会自动排队到主线程
+        self.btn_remote_test.setEnabled(True)
+        self.lb_remote_test.setStyleSheet("color:#2E9E6B;" if ok else "color:#C0392B;")
+        self.lb_remote_test.setText(msg)
 
     def _build_dictionary(self):
         w = QWidget()
@@ -748,10 +851,14 @@ class SettingsWindow(QWidget):
 
         engine = ASREngine(models_dir(), self.settings.data)
         ok, msg = engine.check_models()
-        from ..core.llm import LocalTextEngine
+        from ..core.pipeline import make_text_engine
 
         add_row("版本", f"{APP_NAME} v{APP_VERSION}")
-        add_row("运行方式", "运行时完全离线 · 模型首次需联网下载一次 · 无账号 · 无更新检查 · 无遥测")
+        remote_on = str(self.settings.get("llm_backend", "local")) == "remote"
+        add_row("运行方式",
+                "运行时完全离线 · 模型首次需联网下载一次 · 无账号 · 无更新检查 · 无遥测"
+                + ("；已启用外部大模型：整理 / 语音编辑问答 / 翻译 / 一键总结时会把识别后的文字"
+                   "发送到你填写的服务（音频不上传）" if remote_on else ""))
         self.lb_models = add_row(
             "模型状态", "模型完整 ✓" if ok else
             "模型缺失 ✗  请在「识别」页点「下载语音模型」（仅这一步需联网）\n" + msg)
@@ -763,7 +870,7 @@ class SettingsWindow(QWidget):
         add_row("GPU 说明",
                 "GPU 只提供算力；准确率来自 fp32 全精度与二次复核，灵敏度来自 VAD 档位。"
                 "本机小模型短句实测 CPU 更快，可强制 GPU 对比。")
-        self.lb_llm = add_row("本地 LLM", LocalTextEngine(self.settings.data).status())
+        self.lb_llm = add_row("大模型", make_text_engine(self.settings.data).status())
         add_row("数据位置", str(self.settings.path.parent))
         rows.addStretch(1)
         self.tabs.addTab(page, "关于")
@@ -979,6 +1086,14 @@ class SettingsWindow(QWidget):
                 self, "快捷键无法注册",
                 "以下按键无法注册为热键：\n  · " + "\n  · ".join(bad) + "\n\n" + advice)
             return
+        backend = self.cb_llm_backend.currentData() or "local"
+        if backend == "remote" and self.settings.get("llm_backend", "local") != "remote":
+            # 第一次切到外部大模型：把「会联网发送什么」说清楚，由用户确认
+            if QMessageBox.question(
+                    self, "启用外部大模型",
+                    "切换后，整理 / 语音编辑问答 / 翻译 / 一键总结会把识别后的文字发送到你填写的服务；"
+                    "音频始终只在本机处理，不会上传。\n\n确定启用吗？") != QMessageBox.Yes:
+                return
         self.settings.update({
             "hotkey_dictate": dictate_hotkey,
             "hotkey_ask": ask_hotkey,
@@ -1014,9 +1129,11 @@ class SettingsWindow(QWidget):
             "llm_enabled": self.ck_llm.isChecked(),
             "llm_model_path": self.ed_llm_path.text().strip(),
             "organize_llm": self.ck_organize.isChecked(),
+            "llm_backend": backend,
             "history_retention_days": self.sp_retention.value(),
             "save_audio": self.ck_save_audio.isChecked(),
         })
+        self.settings.update(self._remote_form())
         self.saved.emit(self.settings.data)
         QMessageBox.information(
             self, "已保存",
