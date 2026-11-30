@@ -10,6 +10,7 @@ PySide 不返回的 QTimer 句柄。
 """
 from __future__ import annotations
 
+from app.core import mute
 from app.core.mute import MuteSession
 
 
@@ -57,3 +58,21 @@ def test_end_is_idempotent():
     session.end()                    # 没 begin 就 end（静音功能关闭时）
     session.end()
     assert rec.calls == [False, False]  # 恢复是幂等且安全的
+
+
+def test_set_muted_is_noop_off_macos(monkeypatch, tmp_path):
+    """Windows 没有 CoreAudio：set_muted 直接返回，不去加载库，也不往 mute.log 写异常。
+
+    旧实现每次结束听写都走到这里，尝试加载 /System/Library/Frameworks/CoreAudio，
+    在 Windows 上必然失败，mute.log 每次录音多一条「set_muted(False) 异常」。
+    """
+    monkeypatch.setenv("SAYO_DATA", str(tmp_path))
+    monkeypatch.setattr(mute, "_IS_MAC", False)
+
+    def no_library(*_a, **_k):
+        raise AssertionError("非 macOS 平台不应加载 CoreAudio")
+
+    monkeypatch.setattr(mute.ctypes, "CDLL", no_library)
+    mute.set_muted(True)
+    mute.set_muted(False)
+    assert not (tmp_path / "logs" / "mute.log").exists()

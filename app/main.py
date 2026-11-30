@@ -117,6 +117,42 @@ def log_note(message: str, filename: str = "runtime.log") -> None:
 # ------------------------------------------------------------------ 单实例锁
 # 保活文件描述符：一旦被 GC 关闭，flock 立刻释放，锁就形同虚设。
 _INSTANCE_LOCK_FD: int | None = None
+# Windows 没有 flock：改用内核命名互斥量。同理，句柄必须一直持有到进程退出。
+_INSTANCE_MUTEX_HANDLE: int | None = None
+_INSTANCE_MUTEX_NAME = "Local\\sayo.gui.instance"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _acquire_gui_instance_lock_win() -> bool:
+    """Windows 分支：内核命名互斥量，语义与 flock 一致。
+
+    Local\\ 前缀把互斥量限定在当前登录会话：同一用户再点一次图标会被拦下，
+    别的用户 / 会话里的实例互不影响。进程退出（含崩溃）时内核自动回收，
+    不留过期锁。异常处理与 POSIX 分支相同：一律 fail-open（放行）。
+    """
+    global _INSTANCE_MUTEX_HANDLE
+    try:
+        import ctypes
+        import os
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        # 互斥量名可由环境变量替换：测试用一个随机名字，这样本机开着 sayo 时跑测试，
+        # 测试进程不会被当成「第二个实例」而全部被拒。
+        name = os.environ.get("SAYO_INSTANCE_MUTEX") or _INSTANCE_MUTEX_NAME
+        handle = kernel32.CreateMutexW(None, 0, name)
+        if not handle:
+            raise OSError(f"CreateMutexW 失败，错误码 {ctypes.get_last_error()}")
+        if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)  # 已有实例持有：自己这份句柄不必留
+            return False
+        _INSTANCE_MUTEX_HANDLE = handle
+        return True
+    except Exception as exc:
+        log_note(f"单实例锁初始化失败（已放行）：{type(exc).__name__}: {exc}")
+        return True
 
 
 def _acquire_gui_instance_lock() -> bool:
@@ -129,14 +165,17 @@ def _acquire_gui_instance_lock() -> bool:
 
     用 flock 而非 pidfile：锁由内核持有，进程退出（含崩溃）自动释放，
     不会留下过期锁文件把后续正常启动挡在门外。
+    Windows 没有 flock，改用内核命名互斥量（_acquire_gui_instance_lock_win）。
     --self-check / --file / --cli 不走 GUI 分支，不受此锁影响。
 
     任何异常一律 fail-open（放行）：宁可退化成多实例，也绝不让应用起不来。
     """
+    if sys.platform == "win32":
+        return _acquire_gui_instance_lock_win()
     global _INSTANCE_LOCK_FD
     import os
     try:
-        import fcntl  # macOS / Linux；Windows 无此模块
+        import fcntl  # macOS / Linux
     except ImportError:
         return True
     try:
@@ -515,7 +554,7 @@ class Controller:
         self.state = "idle"
         self.context = AppContext()
         self.last_text = ""  # 最近一次听写的整理结果，供一键总结使用
-        self.push_to_talk = bool(self.settings.get("push_to_talk"))
+        self.push_to_talk = bool(self.settings.get("push_to_talk"))  # 初值；setup_hotkeys() 每次重建时刷新
         self._front_pid = None
         self._force_paste = False  # 胶囊 ✓ 明确要求写进原输入框
         self._ax_nudged = False  # 每次运行最多自动弹一次授权引导
@@ -604,6 +643,9 @@ class Controller:
         self.hotkeys.clear()
         dictate = self.settings.get("hotkey_dictate")
         ask = self.settings.get("hotkey_ask")
+        # 每次重建都按当前设置重新判断「按住说话」：设置里改完保存要立即生效。
+        # 旧实现只在构造时读一次，勾了「按住快捷键说话」必须重启应用才起作用。
+        self.push_to_talk = bool(self.settings.get("push_to_talk"))
         if self.push_to_talk:
             self.hotkeys.register(
                 dictate,
@@ -646,7 +688,12 @@ class Controller:
         Recorder.invalidate_device_cache()  # 重听一次，别继续沿用坏设备
         self._force_probe_next = True  # 这次允许同步探测（重试值得等 0.5s，找健康设备）
         self.state = "idle"
+        retries = self._silent_retries
         self.begin()
+        # 这是同一次听写里的自动重试，不是新一轮听写：begin() 会把计数清零，这里要
+        # 还回去。否则重开后仍没声音时计数又是 0，再次重开、再清零……每 2 秒丢一次
+        # 音频，永远到不了「麦克风始终没有声音」那条提示。用户重新按键才开始新一轮计数。
+        self._silent_retries = retries
 
     def _handle_mic_error(self, msg: str) -> None:
         """麦克风打不开时区分根因：权限未授权就主动弹授权框 + 打开设置，别只报错。"""
@@ -784,9 +831,28 @@ class Controller:
             )
             self.session.sig_result.emit(result)
         except Exception as exc:
-            self.session.sig_error.emit(f"识别失败：{exc}")
+            self._recover_to_idle(f"识别失败：{type(exc).__name__}: {exc}")
+
+    def _recover_to_idle(self, message: str) -> None:
+        """识别 / 输出链路意外失败后的统一收尾：回到 idle 并提示用户。
+
+        begin() 与 toggle() 都要求 state == "idle" 才会动作。失败后如果不复位，
+        state 会一直停在 transcribing，快捷键从此按了没反应，只能重启应用。
+        先发 idle 让浮层收起，再发错误提示（浮层短暂显示后自动消失）。
+        """
+        log_note(message)
+        self.state = "idle"
+        self.session.sig_state.emit("idle", "")
+        self.session.sig_error.emit(message)
 
     def on_result(self, result):
+        try:
+            self._write_result(result)
+        except Exception as exc:
+            # 输出链路意外抛异常（例如剪贴板不可用）：和识别失败一样必须回到 idle
+            self._recover_to_idle(f"文字输出失败：{type(exc).__name__}: {exc}")
+
+    def _write_result(self, result):
         # 无论本次有没有识别到文字都必须清掉标记，否则「空结果」会把
         # 强制粘贴误留到下一次听写。
         force = self._force_paste

@@ -2,7 +2,10 @@
 sherpa-onnx==1.13.8
 numpy>=1.26,<3
 sounddevice>=0.5.1
-PySide6-Essentials>=6.8,<7
+# 上限 6.12：6.12.0 的 QPainterPath.moveTo / lineTo(x, y) 每次调用都会多减一次 None 的
+# 引用计数，Python 3.10 / 3.11 下浮层开始录音几秒后解释器就直接中止（6.8.3、6.11.3 正常，
+# 回归测试见 tests/test_overlay_refcount.py）。上游修复并通过该测试后再放开。
+PySide6-Essentials>=6.8,<6.12
 pynput>=1.7.7
 pyperclip>=1.9.0
 pypinyin>=0.53.0
