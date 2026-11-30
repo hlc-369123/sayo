@@ -43,6 +43,9 @@ jobs:
             --basetemp=${{ runner.temp }}/pytest
 
       - name: Offline source audit
+        env:
+          # Windows 构建机的控制台编码是 cp1252，不设这个，提示里的中文打印不出来（UnicodeEncodeError）
+          PYTHONUTF8: "1"
         run: |
           python -c "import sys; from app.core.offline import audit_source; hits = audit_source('app'); print('联网关键字命中:', len(hits)); [print(h) for h in hits]; sys.exit(1 if hits else 0)"
 
