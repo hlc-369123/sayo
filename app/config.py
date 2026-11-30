@@ -173,6 +173,14 @@ DEFAULT_SETTINGS: dict = {
     "organize_llm": False,
     "organize_min_chars": 10,  # 短于此长度的结果不做大模型整理，避免过度改写
     "organize_default_migrated_v2": False,  # 一次性迁移标记，防止升级用户仍被默认值拖慢
+    # ---- 大模型来源 ----
+    # local = 本机 GGUF 模型（完全离线，默认）；remote = 外部大模型（兼容 chat/completions 接口，需联网）。
+    # 外部大模型只发送识别后的文字（绝不发送音频），且仅在用户主动选择并填好下面三项后才会发请求。
+    "llm_backend": "local",
+    "remote_base_url": "",     # 填到 v1 这一级即可，程序会在末尾拼接 /chat/completions
+    "remote_api_key": "",      # 明文保存在本机配置文件里
+    "remote_model": "",
+    "remote_timeout_s": 30,    # 单次请求最长等待（秒）；超时则保留规则润色原文
     "offline_lock": True,  # True = 主动封锁所有出站 socket（进程级硬约束）
     "launch_at_login": False,
 }

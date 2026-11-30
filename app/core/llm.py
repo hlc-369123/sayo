@@ -4,8 +4,9 @@
   · 「改写选中文字 / 边说边翻译 / 就选中文字提问」在打包了本地 GGUF 模型时可用，
     推理完全在本机 CPU/GPU 上完成；
   · 未打包模型时，仍提供无需模型的确定性命令（缩短、扩写、要点化、正式化、大小写等）；
-  · 「联网实时问答 / 搜索网页 / 云同步」在纯离线约束下不可实现，界面会明确提示，
-    不做任何伪装成在线能力的假响应。
+  · 「搜索网页 / 云同步」在纯离线约束下不可实现，界面会明确提示，不做任何伪装成在线能力的假响应；
+  · 大模型的另一个来源是 remote_llm.RemoteTextEngine（外部大模型，默认关闭、由用户显式开启）：
+    它继承本类，只替换最底层的「调用模型」一步，来源标记与报错前缀通过 SOURCE / LABEL 区分。
 """
 from __future__ import annotations
 
@@ -15,6 +16,17 @@ from pathlib import Path
 
 
 class LocalTextEngine:
+    # 来源标记与报错前缀。子类（外部大模型）只改这两项，对外行为与本机模型完全一致；
+    # 上层用 source in pipeline.LLM_SOURCES 判断「大模型成功返回」。
+    SOURCE = "local-llm"
+    LABEL = "本地模型"
+
+    # 问答提示词：本机模型只能基于给定文字作答（外部大模型会换成可直接提问的通用助手）。
+    _ASK_SYSTEM = (
+        "你是离线助手。只能基于用户提供的文字作答；资料不足时直接说明无法从给定文字得出结论。"
+        "不要编造事实，不要声称可以联网。"
+    )
+
     def __init__(self, settings: dict):
         self.settings = settings
         self._llm = None
@@ -133,9 +145,9 @@ class LocalTextEngine:
                     "保持原文语言，除非指令明确要求翻译。",
                     f"【指令】{instruction}\n【原文】\n{selected}",
                 )
-                return text, "local-llm"
+                return text, self.SOURCE
             except Exception as exc:
-                return f"[本地模型推理失败：{exc}]", "error"
+                return f"[{self.LABEL}推理失败：{exc}]", "error"
         return "", "unsupported"
 
     def translate(self, text: str, target: str) -> tuple[str, str]:
@@ -145,22 +157,21 @@ class LocalTextEngine:
                     "你是翻译助手。只输出译文，不要解释，不要加引号。译文要符合目标语言的自然书写习惯。",
                     f"把下面的内容翻译成{target}：\n{text}",
                 )
-                return out, "local-llm"
+                return out, self.SOURCE
             except Exception as exc:
-                return f"[本地模型推理失败：{exc}]", "error"
+                return f"[{self.LABEL}推理失败：{exc}]", "error"
         return "", "unsupported"
 
     def ask(self, selection: str, question: str) -> tuple[str, str]:
         if self.available():
             try:
                 out = self._generate(
-                    "你是离线助手。只能基于用户提供的文字作答；资料不足时直接说明无法从给定文字得出结论。"
-                    "不要编造事实，不要声称可以联网。",
+                    self._ASK_SYSTEM,
                     f"【问题】{question}\n【给定文字】\n{selection or '（无）'}",
                 )
-                return out, "local-llm"
+                return out, self.SOURCE
             except Exception as exc:
-                return f"[本地模型推理失败：{exc}]", "error"
+                return f"[{self.LABEL}推理失败：{exc}]", "error"
         return "", "unsupported"
 
     # ------------------------------------------------------------ 口述稿整理
@@ -299,18 +310,18 @@ class LocalTextEngine:
             # 命中则整条精修作废，上层保留规则润色原文，绝不静默写入被改坏的文本。
             if self._protect_violated(text, out):
                 return "", "guard-rejected"
-            return out, "local-llm"
+            return out, self.SOURCE
         except Exception as exc:
-            return f"[本地模型整理失败：{exc}]", "error"
+            return f"[{self.LABEL}整理失败：{exc}]", "error"
 
     # ------------------------------------------------------------ 一键总结
     _SUMMARY_MODES = {
         "points": (
-            "你是离线总结助手。把给定文字提炼成要点列表：5 条以内，每条一行、以「- 」开头，"
+            "你是总结助手。把给定文字提炼成要点列表：5 条以内，每条一行、以「- 」开头，"
             "每条只保留一个关键信息；不新增内容、不编造，只用原文字词。只输出要点，不要解释。"
         ),
         "brief": (
-            "你是离线总结助手。把给定文字提炼成一段不超过 100 字的短摘要，"
+            "你是总结助手。把给定文字提炼成一段不超过 100 字的短摘要，"
             "覆盖核心结论与关键信息；不新增内容、不编造。只输出摘要正文，不要解释。"
         ),
     }
@@ -324,9 +335,9 @@ class LocalTextEngine:
         system = self._SUMMARY_MODES.get(style, self._SUMMARY_MODES["points"])
         try:
             out = self._generate(system, f"【待总结文字】\n{text.strip()}", max_tokens=512)
-            return out, "local-llm"
+            return out, self.SOURCE
         except Exception as exc:
-            return f"[本地模型总结失败：{exc}]", "error"
+            return f"[{self.LABEL}总结失败：{exc}]", "error"
 
     # ------------------------------------------------------------ 确定性命令
     @staticmethod

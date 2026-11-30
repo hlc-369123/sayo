@@ -4,6 +4,8 @@
   · 允许 AF_UNIX 本地套接字（Qt/系统 IPC 需要），禁止一切 IP 连接（含 127.0.0.1 以外的 TCP/UDP）
   · 禁止 urllib / http.client 等标准库出站请求
   · 无账号体系、无许可证服务器、无更新检查、无遥测、无崩溃上报
+  · 仅有的两处出站请求都由用户主动开启：获取语音模型（一次性下载），以及可选的
+    外部大模型（默认关闭；开启后只发送识别后的文字，见 remote_llm.py）
 """
 from __future__ import annotations
 
@@ -132,8 +134,9 @@ def audit_source(root: str) -> list[str]:
     )
     hits: list[str] = []
     for p in Path(root).rglob("*.py"):
-        if p.name in {"offline.py", "model_download.py"}:
-            # 守卫本体 / 用户主动触发的模型下载器含被审计关键字，跳过
+        if p.name in {"offline.py", "model_download.py", "remote_llm.py"}:
+            # 守卫本体，以及仅有的两个由用户主动开启的联网模块（语音模型下载、可选的外部大模型），
+            # 本身就含被审计关键字，跳过
             continue
         if any(part in {"build", "dist", ".venv", "scripts", "tests"} for part in p.parts):
             continue
