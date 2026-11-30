@@ -24,6 +24,7 @@
 - **设置窗口的默认键提示改为按配置动态生成。** 原先写死「默认听写键是单按 Alt」，与已改为 `Ctrl+Alt+空格` 的默认值自相矛盾，新装用户会照着错提示去按键。
 - **Windows 托盘图标与 exe/快捷方式图标统一为同一张圆角图**（`icon-windows.ico`，缺失时回退 `icon.ico`）。此前托盘用的是方角版本，浅色任务栏上会看到一个黑方块，和桌面图标对不上。
 - **构建脚本不再把「安装包刻意不带模型」误报成失败。** `verify_offline.py --check-models` 原本在构建机上必然打出「未通过 · 请勿发布该安装包」；新增 `--expect-unbundled`，缺失按「首启自动下载并校验」处理，校验和不匹配仍然报错。三个平台的构建脚本都改用该开关。
+- **CI 的 Windows 任务一直失败的问题修掉了。** `choco install innosetup` 装出来的编译器没有 `Languages` 目录，`windows.iss` 里 `compiler:Languages\ChineseSimplified.isl` 直接报 `Couldn't open include file`，导致 `Release` 工作流的 Windows 任务必挂、`挂到 Release` 被跳过。语言包改为随仓库分发（`packaging/ChineseSimplified.isl`），并用 `SourcePath` 拼绝对路径，不再依赖编译器安装目录。
 
 ## [v1.0.1] - 2026-11-27
 
