@@ -30,7 +30,7 @@ macOS + Windows 双平台正式版，两个平台同一版本号。合入 Mac �
 - 版本号统一取 `app/config.py` 的 `APP_VERSION`，构建脚本与安装器不再各自写死。
 - `build_windows.ps1` 对 PyInstaller / Inno Setup 的退出码做 fail-fast 检查：打包失败立即中止，不再静默沿用上一次的旧产物（表现为安装包哈希不变却看不出报错）；受限环境里改为先把旧 `dist\sayo` 重命名挪走，避开「批量删除被拦」。
 
-## [Unreleased]
+## [v1.0.2] - 2026-11-30
 
 ### 修复
 
