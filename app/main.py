@@ -27,7 +27,7 @@ from .core.live import LiveTranscriber
 from .core.model_bootstrap import ModelBootstrap
 from .core import model_download
 from .core.offline import enforce_offline_lock, offline_lock_active
-from .core.pipeline import AppContext, DictationPipeline
+from .core.pipeline import AppContext, DictationPipeline, make_text_engine
 from .core.recorder import Recorder, RecorderError, read_wav
 from .core.storage import Storage
 from .platform import permissions
@@ -134,12 +134,16 @@ def _acquire_gui_instance_lock_win() -> bool:
     global _INSTANCE_MUTEX_HANDLE
     try:
         import ctypes
+        import os
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
         kernel32.CreateMutexW.restype = ctypes.c_void_p
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.CloseHandle.restype = ctypes.c_int
-        handle = kernel32.CreateMutexW(None, 0, _INSTANCE_MUTEX_NAME)
+        # 互斥量名可由环境变量替换：测试用一个随机名字，这样本机开着 sayo 时跑测试，
+        # 测试进程不会被当成「第二个实例」而全部被拒。
+        name = os.environ.get("SAYO_INSTANCE_MUTEX") or _INSTANCE_MUTEX_NAME
+        handle = kernel32.CreateMutexW(None, 0, name)
         if not handle:
             raise OSError(f"CreateMutexW 失败，错误码 {ctypes.get_last_error()}")
         if ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
@@ -407,6 +411,7 @@ def self_check(settings: Settings) -> int:
     for line in accel.status_lines():
         print("加速：", line)
     print("推理配置：", accel.capability_summary(settings.data))
+    print("大模型：", make_text_engine(settings.data).status())
     print("数据目录：", settings.path.parent)
     print("历史条数：", len(storage.search_history()))
     try:
@@ -805,7 +810,11 @@ class Controller:
         if self.settings.get("save_audio", False) and audio.size:
             audio_path = self.recorder.save_wav(audio)
         self.state = "transcribing"
-        self.session.sig_state.emit("transcribing", "本地识别与润色中…")
+        # 用了外部大模型就如实提示「要联网等待」，不把它说成「本地」
+        self.session.sig_state.emit(
+            "transcribing",
+            "识别中，随后交给外部大模型…"
+            if self.pipeline.uses_remote_llm(self.mode) else "本地识别与润色中…")
         mode, ctx = self.mode, self.context
         self.executor.submit(self._work, audio, mode, ctx, seconds, audio_path, device_name)
 
@@ -1376,7 +1385,7 @@ def run_gui(settings: Settings) -> int:
                         f"T3_paste_call={(t_done - t_paste) * 1000:.0f}ms "
                         f"total_from_emit={(t_done - t_emit) * 1000:.0f}ms "
                         f"chars={len(result.text)} "
-                        f"llm_in_path={'本机大模型整理' in result.applied}",
+                        f"llm_in_path={any('大模型整理' in a for a in result.applied)}",
                         "latency.log")
 
             threading.Thread(target=_work, daemon=True, name="sayo-paste").start()

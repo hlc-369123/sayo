@@ -1,0 +1,103 @@
+name: Build Windows package
+
+# 手动出 Windows 安装包（Setup.exe / 免安装 ZIP）：只作为工作流产物供下载，
+# 不创建 Release、不动 main。正式发版仍走 release.yml（推 v* 标签）；
+# 这个工作流用于发版前先在 Windows 构建机上验证包。GitHub 只登记默认分支上的工作流，
+# 所以合进 main 之前，靠指向 main 的 PR 来触发它（PR 事件使用 PR 分支里的工作流文件）；
+# 合并之后也可以在任意分支上手动触发。
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # 与 ci.yml 的 test-windows 相同：先在 Windows 上跑一遍单元测试，红了就不出包。
+  test:
+    name: 单元测试（Windows）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -q --upgrade pip
+          python -m pip install -q -r requirements-build.txt -r requirements-windows.txt
+
+      - name: Unit tests
+        shell: pwsh
+        env:
+          SAYO_DATA: ${{ runner.temp }}/sayo-test
+        # 模型权重不进仓库；真实 ASR 用例需本地模型。实时窗口用例在 CI 慢机器上会超时，均留本地验证。
+        run: |
+          python -m pytest -q tests `
+            --deselect=tests/test_audio_gate.py::test_asr_still_transcribes_real_speech `
+            --deselect=tests/test_live.py::test_following_speech_revises_earlier_text `
+            --basetemp=${{ runner.temp }}/pytest
+
+      - name: Offline source audit
+        env:
+          # Windows 构建机的控制台编码是 cp1252，不设这个，提示里的中文打印不出来（UnicodeEncodeError）
+          PYTHONUTF8: "1"
+        run: |
+          python -c "import sys; from app.core.offline import audit_source; hits = audit_source('app'); print('联网关键字命中:', len(hits)); [print(h) for h in hits]; sys.exit(1 if hits else 0)"
+
+  # 与 release.yml 的 windows 作业相同，区别只是产物上传为工作流产物，而不是挂到 Release。
+  windows:
+    name: Windows 安装包（Setup.exe / ZIP）
+    runs-on: windows-latest
+    needs: test
+    env:
+      # 用 setup-python 装好的解释器，省掉重复建 venv 的时间
+      SAYO_PYTHON: python
+      # CI 机器上没有语音模型，跳过模型完整性校验；测试由上面的 test 作业把关
+      SAYO_SKIP_MODEL_CHECK: "1"
+      SAYO_SKIP_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: 安装 Inno Setup
+        run: |
+          choco install innosetup --no-progress -y
+          # packaging/windows.iss 用简体中文语言包做安装器界面：语言包随仓库分发（packaging/
+          # ChineseSimplified.isl），安装脚本按源码目录引用，不依赖编译器安装目录里有没有 Languages。
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+                  Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "找不到 ISCC.exe，Inno Setup 没有装上" }
+
+      - name: 构建
+        shell: pwsh
+        run: ./scripts/build_windows.ps1
+
+      - name: 生成 sha256
+        shell: pwsh
+        run: |
+          # 只看 dist 第一层：dist\sayo\ 是解包目录，里面的 sayo.exe 不需要校验文件
+          $files = Get-ChildItem -Path dist -File | Where-Object { $_.Name -match '^sayo-\d.*\.(exe|zip)$' }
+          if (-not $files) { throw "dist 里没有安装包，构建可能失败" }
+          foreach ($f in $files) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)" | Out-File -FilePath "$($f.FullName).sha256" -Encoding ascii -NoNewline
+            Write-Host "sha256 $($f.Name)"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/sayo-*-windows-setup.exe
+            dist/sayo-*-windows-x64.zip
+            dist/sayo-*.sha256
+          if-no-files-found: error

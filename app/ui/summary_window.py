@@ -97,7 +97,7 @@ class SummaryWindow(QWidget):
         if not src:
             self.lb_status.setText("源文本为空：先听写一段话，或在上方粘贴文字")
             return
-        self.lb_status.setText("本机模型总结中…（长文本约需十几秒）")
+        self.lb_status.setText("大模型总结中…（本机模型长文本约需十几秒；外部大模型需联网）")
         style = self.cb_style.currentData() or "points"
         if self._executor is not None:
             self._executor.submit(self._work, src, style)
@@ -113,11 +113,13 @@ class SummaryWindow(QWidget):
         self.filled.emit(out, source)
 
     def _fill(self, out: str, source: str):
-        if source == "local-llm" and out:
+        from ..core.pipeline import LLM_SOURCES
+        if source in LLM_SOURCES and out:
             self.ed_result.setPlainText(out)
-            self.lb_status.setText("完成 · 结果只存在本机")
+            self.lb_status.setText("完成 · 结果只存在本机" if source == "local-llm"
+                                   else "完成 · 文字已交给外部大模型处理，结果只存在本机")
         elif source == "unavailable":
-            self.lb_status.setText("未找到本机 GGUF 模型：见 设置 → 润色 → 整理状态")
+            self.lb_status.setText("大模型不可用：见 设置 → 润色 的「大模型来源」与整理状态")
         else:
             self.lb_status.setText(out or "总结失败")
 

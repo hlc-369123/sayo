@@ -25,17 +25,27 @@ except Exception:  # pragma: no cover - 无 PortAudio 的环境（构建/部分�
     _CALLBACK_ABORT = None
 
 # ---- 输入设备健康探测 ----------------------------------------------------
-# 真实麦克风即使环境安静，每个音频块也有连续底噪（rms≈0.001~0.02）；
-# 断流的蓝牙链路 / 失效的虚拟声卡则是「大部分块精确为 0 + 零星爆音」。
-# 后者 peak 很高、max_rms 也不小，单看电平完全测不出来，必须看有效块占比。
+# 真实麦克风即使环境很安静，每个音频块也带着微小的非零底噪：有环境噪声时 rms≈0.001~0.02，
+# 在安静的房间里可以低到 0.00003；有的音频处理链路在人不出声时干脆输出精确的 0。
+# 断流的蓝牙链路 / 失效的虚拟声卡则是「大部分块接近 0 + 零星爆音」。
+# 所以「电平低」说明不了设备坏了——凭电平没法把「安静房间里的好麦克风」和坏设备区分开，
+# 误换设备的代价比不换更大。这里只识别断续流这种明确的坏形态。
 _PROBE_SECONDS = 0.35
-_PROBE_FLOOR = 0.0005      # 录音中判定「这一块有声音」的最低电平
-_PROBE_ALIVE = 0.0003      # 设备探测：真实麦克风底噪的下限
-_HEALTHY_RATIO = 0.6       # 有效块占比 ≥ 此值才算可用输入设备
+_PROBE_FLOOR = 0.0005      # 「正常电平」的块的最低电平
+_PROBE_ALIVE = 0.00002     # 「带着底噪」的块的最低电平（数字静音是精确的 0）
+_PROBE_NEAR_ZERO = 0.00015 # 「接近 0」的块的最高电平：断续流里夹在爆音之间的那些块
+_PROBE_POP = 0.02          # 远高于正常电平的孤立块：断流链路常见的零星爆音
+_HEALTHY_RATIO = 0.6       # 探测得分 ≥ 此值才算可用输入设备
+# 静音流判定看时间而不是看电平：用户按下快捷键后先想一想再开口很正常，安静房间里麦克风
+# 送来的本来就是 0 或极小的值。此前按「1.5 秒后仍无正常电平」判假死并自动重开，实测
+# 安静环境下一天 26 次录音有 16 次被误掐。等够这么久仍然一点声音都没有才判定。
+_SILENT_CHECK_S = 6.0
+_SILENT_MAX_RMS = 0.0002   # 最响的一块也低于这个电平：流没在送数据
 _CACHE_TTL = 120.0         # 探测结果缓存秒数；设备列表变化会立即失效
 _PROBE_LOCK = threading.Lock()
 # 「跟随系统默认」在 PortAudio 里的别名：都指向同一个默认设备。默认收不到声音时
-# 把它们当备用设备换过去，等于没换。
+# 把它们当备用设备换过去，等于没换。英文名只作兜底：真正可靠的是按位置判断
+# （Recorder._default_alias_indexes），因为 DirectSound 那个别名的名字会随系统显示语言变。
 _DEFAULT_ALIASES = frozenset({
     "microsoft sound mapper - input",  # Windows MME 映射器
     "primary sound capture driver",    # Windows DirectSound 主捕获设备
@@ -79,10 +89,14 @@ def probe_input_device(index: int, seconds: float = _PROBE_SECONDS) -> float | N
     body = blocks[2:]  # 丢掉开流瞬态
     if len(body) < 3:
         return 0.0
-    ratio = sum(1 for v in body if v > _PROBE_ALIVE) / len(body)
-    if ratio < 0.35 and max(body) > 0.02:
-        return 0.0  # 零星爆音，不是人声
-    return ratio
+    loud = [v for v in body if v > _PROBE_FLOOR]        # 正常电平的块
+    near_zero = sum(1 for v in body if v < _PROBE_NEAR_ZERO)
+    # 明确的坏形态：几乎全是接近 0 的块，只冒出一两个高爆音（实测某蓝牙默认输入 33 块里
+    # 只有 1 块 0.13）。除此之外一律视为可用：安静房间里好的麦克风送来的也是 0 或极小值。
+    if (len(body) < 3 or (len(loud) <= 2 and max(body) > _PROBE_POP
+                          and near_zero / len(body) > 0.5)):
+        return 0.0  # 断续流 / 没有数据
+    return 1.0
 
 
 class RecorderError(RuntimeError):
@@ -120,6 +134,7 @@ class Recorder:
         self._input_max_rms = 0.0
         self._block_rms: list[float] = []
         self._silent_checked = False
+        self._close_worker = None  # 上一轮流的后台关闭线程（见 stop），重开前要先等它
         self.auto_device_note = ""  # 自动绕开坏设备时的说明，供状态栏/日志使用
         # 自动选中的设备名：由 Controller 写回 settings.json，
         # 下次启动不必重新把每台设备都探一遍（实测 4 个输入设备 ~573ms）。
@@ -169,20 +184,40 @@ class Recorder:
     @staticmethod
     def _looks_silent(block_count: int, max_rms: float,
                       block_rms: list[float] | None = None) -> bool:
-        """输入流假死判定：没收到块、全零，或「断续流」。
+        """输入流假死判定：自开始录音以来一点声音都没有，或是「断续流」。
 
-        真实麦克风即使安静也有连续底噪（rms ≈ 0.001~0.02），静音流是精确
-        0.0。但断流的蓝牙设备会偶发一个爆音把 max_rms 抬到 0.1 以上，单看
-        最大电平会漏判：实测某蓝牙默认输入 35 块里 9 块精确为 0、其余近零、
-        只有 1 块 0.13。因此同时看「有效块占比」，低于 25% 即判为假死。
+        只看「开头很安静」会误判：用户按下快捷键后先想一想再开口很正常，安静房间里
+        麦克风送来的本来就接近 0，有的处理链路在人不出声时干脆输出精确的 0。所以这个
+        判定只在 _silent_stream_detected 认为等够时间之后才使用：
+        · 最响的一块也低于 _SILENT_MAX_RMS：流没在送数据；
+        · 几乎全是接近 0 的块，只冒出一两个高爆音：断流的蓝牙链路（实测某蓝牙默认
+          输入 35 块里 9 块精确为 0、其余近零、只有 1 块 0.13）。
         """
-        if block_count < 5 or max_rms < 0.0002:
+        if block_count < 5:
+            return True
+        if max_rms < _SILENT_MAX_RMS:
             return True
         if block_rms:
-            live = sum(1 for v in block_rms if v > _PROBE_FLOOR)
-            if live / max(1, len(block_rms)) < 0.25:
-                return True
+            loud = sum(1 for v in block_rms if v > _PROBE_FLOOR)
+            near_zero = sum(1 for v in block_rms if v < _PROBE_NEAR_ZERO)
+            if (loud <= 2 and max_rms > _PROBE_POP
+                    and near_zero / len(block_rms) > 0.5):
+                return True  # 断续流
         return False
+
+    @staticmethod
+    def _silent_stream_detected(elapsed: float, block_count: int, max_rms: float,
+                                block_rms: list[float] | None = None) -> bool:
+        """开始录音 elapsed 秒时是否应报「静音流」。
+
+        开头 _SILENT_CHECK_S 秒内不因为「安静」报警，只有一种情况例外：1.5 秒过去连
+        一个音频块都没收到（流根本没跑起来）。
+        """
+        if block_count < 5:
+            return elapsed > 1.5
+        if elapsed < _SILENT_CHECK_S:
+            return False
+        return Recorder._looks_silent(block_count, max_rms, block_rms)
 
     # ---- 自动绕开断流输入设备 -------------------------------------------
     @staticmethod
@@ -200,6 +235,25 @@ class Recorder:
             return "unknown"
 
     @staticmethod
+    def _default_alias_indexes(sd) -> set[int]:
+        """「跟随系统默认」的别名在设备表里的位置。
+
+        PortAudio 里 MME 的第一台设备是声音映射器（Microsoft Sound Mapper - Input），
+        Windows DirectSound 的第一台是主声音捕获驱动程序，两者都只是系统默认的另一个
+        入口。按位置判断而不按名字：名字会随系统显示语言变（中文系统上是
+        「主声音捕获驱动程序」），只按英文名排除在非英文系统上会漏。
+        """
+        try:
+            first: dict[str, int] = {}
+            for i, d in enumerate(sd.query_devices()):
+                api = str(sd.query_hostapis(int(d["hostapi"]))["name"])
+                if api.startswith("MME") or api.startswith("Windows DirectSound"):
+                    first.setdefault(api, i)
+            return set(first.values())
+        except Exception:
+            return set()
+
+    @staticmethod
     def _input_candidates(default_idx: int | None,
                           preferred: str | None = None) -> list[tuple[int, str]]:
         """候选输入设备：上次自检可用的设备最优先，其余内置麦克风优先。
@@ -212,11 +266,12 @@ class Recorder:
         except Exception:
             return []
         out = []
+        aliases = Recorder._default_alias_indexes(sd)
         for i, d in enumerate(sd.query_devices()):
             if d.get("max_input_channels", 0) <= 0 or i == default_idx:
                 continue
             name = str(d.get("name", ""))
-            if name.lower() in _DEFAULT_ALIASES:
+            if i in aliases or name.lower() in _DEFAULT_ALIASES:
                 continue  # 系统默认的别名：换过去等于没换
             low = name.lower()
             builtin = any(k in low for k in
@@ -383,6 +438,12 @@ class Recorder:
     def start(self, device=None, *, force_probe: bool = False) -> None:
         if self._recording:
             return
+        # 上一轮的流可能还在后台关闭（自动重开时常见）：独占式的设备要等它真正关掉
+        # 才能再打开，否则这里会「打不开」而掉回系统默认。
+        worker = self._close_worker
+        if worker is not None and worker.is_alive():
+            worker.join(self._INACTIVE_WAIT_SEC + 1.5)
+        self._close_worker = None
         stop_event, inactive_event = self._start_event_pair_for_test()
         try:
             import sounddevice as sd
@@ -536,17 +597,18 @@ class Recorder:
                 return
             elapsed = time.time() - self._started_at
             silent = time.time() - self._last_voice_at
-            # 静音流自检：开始约 1.5 秒后仍无任何非零样本，只报一次
-            if not self._silent_checked and elapsed > 1.5:
+            # 静音流自检（判定与时机见 _silent_stream_detected）：开头几秒不因为
+            # 「安静」报警；流根本没送数据时才立即报。只报一次。
+            if not self._silent_checked and self._silent_stream_detected(
+                    elapsed, self._block_count, self._input_max_rms,
+                    list(self._block_rms)):
                 self._silent_checked = True
-                if self._looks_silent(self._block_count, self._input_max_rms,
-                                      list(self._block_rms)):
-                    if self.on_silent_stream:
-                        try:
-                            self.on_silent_stream(self.device_name)
-                        except Exception:
-                            pass
-                    return
+                if self.on_silent_stream:
+                    try:
+                        self.on_silent_stream(self.device_name)
+                    except Exception:
+                        pass
+                return
             if elapsed >= max_seconds or (silence_limit > 0 and elapsed > 1.0 and silent >= silence_limit):
                 if self.on_auto_stop:
                     self.on_auto_stop()
@@ -616,6 +678,7 @@ class Recorder:
             worker = threading.Thread(
                 target=_close_stream, name="sayo-stream-close", daemon=True)
             worker.start()
+            self._close_worker = worker
         # 增益统一交给识别前端 audio_gate.preprocess：那里会先判断是否真有语音，
         # 且把增益限制在 3 倍以内。旧版在这里无条件把峰值拉到 0.85，
         # 纯底噪曾被放大 17 倍，直接导致模型编出乱码句子。
