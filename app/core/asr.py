@@ -69,19 +69,23 @@ def looks_like_hallucination(text: str, *, active_ratio: float | None = None,
 
     必须同时满足两条，宁可漏杀也不误杀：
     1. 归一化后**完全等于**某个幻觉词（不是包含——「我想听 the 这首歌」不受影响）
-    2. 音频证据弱：有效帧占比 < 0.45
+    2. 音频证据弱：有效帧占比 < 0.30
 
-    0.45 这条线是实测标出来的：真实语音 active_ratio ≥ 0.58，呼吸/敲键盘
-    ≤ 0.36，中间留了足够余量。**不再把「时长短」单独作为判据**——真的只说
-    一个「OK」也就 0.5 秒左右，有效帧占比却接近 1，用时长去杀会误伤。
-    active_ratio 未知时才退回「时长很短」这条弱判据。
+    0.30 这条线是实测 + 误杀反馈调出来的：
+    - 呼吸 / 键盘声等纯噪声 active_ratio ≤ 0.36（高灵敏档下）；
+    - 真实语音 ≥ 0.58，但带换气 / 停顿 / 轻声时会掉到 0.30~0.50；
+    - 0.45 太严，会把「开头清嗓子 + 一句完整英文」这种真实场景误杀
+      （v1.0.3 胶囊里左侧闪 Yes. 右侧空着，就是这条）。
+    **不再把「时长短」单独作为判据**——真的只说一个「OK」也就 0.5 秒左右，
+    有效帧占比却接近 1，用时长去杀会误伤。active_ratio 未知时才退回
+    「时长很短」这条弱判据。
     """
     norm = normalize_for_match(text)
     if not norm or norm not in HALLUCINATION_WORDS:
         return False
     if active_ratio is None:
         return duration_s is not None and duration_s < 0.8
-    return active_ratio < 0.45
+    return active_ratio < 0.30
 
 
 def is_meaningless(text: str) -> bool:
