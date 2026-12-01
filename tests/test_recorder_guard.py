@@ -79,7 +79,7 @@ def _fake_stream_with_amps(monkeypatch, amps):
 
 
 def test_probe_rejects_intermittent_bluetooth_stream(monkeypatch):
-    _fake_stream_with_amps(monkeypatch, [0.0] * 9 + [0.0001] * 25 + [0.1379])
+    _fake_stream_with_amps(monkeypatch, [0.0] * 5 + [0.0001] + [0.1379])
     assert recorder_mod.probe_input_device(0) == 0.0
 
 
@@ -437,3 +437,87 @@ def test_invalidate_device_cache_forgets_last_working_device():
     Recorder._last_good_name = "x"
     Recorder.invalidate_device_cache()
     assert Recorder._last_good_name is None
+
+
+# ---------------------------------------------------------------- 安静环境 / 静音流判定时机
+def test_silence_at_the_start_of_a_recording_is_not_a_dead_stream():
+    """用户按下快捷键后先想一想再开口很正常；安静房间里麦克风送来的是极小的底噪，甚至
+    精确的 0（有的处理链路在人不出声时就这样）。此前按「1.5 秒后仍无正常电平」判假死并
+    自动重开，实测一天 26 次录音有 16 次被误掐。现在要等够 _SILENT_CHECK_S 秒才判定。"""
+    check = Recorder._silent_stream_detected
+    quiet = [0.00003] * 32                                   # 安静房间的真实底噪
+    zeros = [0.0] * 32                                       # 处理链路在人不出声时输出的精确 0
+    late_speech = [0.00003] * 24 + [0.03, 0.05, 0.04, 0.06]  # 1.2 秒后才开口
+    for blocks in (quiet, zeros, late_speech):
+        assert check(1.6, len(blocks), max(blocks), blocks) is False
+    assert check(3.0, len(quiet), max(quiet), quiet) is False
+    assert check(5.9, len(zeros), 0.0, zeros) is False
+    # 一直没声音：6 秒后才判定（重开一次无害，本来就没录到话）
+    assert check(6.1, len(quiet), max(quiet), quiet) is True
+    assert check(6.1, len(zeros), 0.0, zeros) is True
+    # 开口之后：不判定
+    talking = late_speech + [0.04] * 100
+    assert check(6.1, len(talking), max(talking), talking) is False
+
+
+def test_stream_that_delivers_nothing_is_reported_right_away():
+    assert Recorder._silent_stream_detected(1.0, 0, 0.0, []) is False
+    assert Recorder._silent_stream_detected(1.6, 0, 0.0, []) is True
+    assert Recorder._silent_stream_detected(1.6, 3, 0.0, [0.0, 0.0, 0.0]) is True
+
+
+def test_intermittent_stream_is_still_detected_after_the_grace_period():
+    broken = [0.0] * 9 + [0.0001] * 25 + [0.1379]
+    assert Recorder._silent_stream_detected(6.1, len(broken), max(broken), broken) is True
+    healthy = [0.002, 0.006, 0.011, 0.0038, 0.005] * 8
+    assert Recorder._silent_stream_detected(6.1, len(healthy), max(healthy), healthy) is False
+
+
+def test_probe_only_rejects_the_intermittent_pattern(monkeypatch):
+    """电平低说明不了设备坏了：安静房间里好的麦克风送来的也是 0 或极小值。探测只识别
+    「几乎全是接近 0 的块 + 零星爆音」这种明确的坏形态，其余一律视为可用。"""
+    _fake_stream_with_amps(monkeypatch, [0.0, 0.0] + [0.00003] * 8)
+    assert recorder_mod.probe_input_device(0) >= recorder_mod._HEALTHY_RATIO
+    _fake_stream_with_amps(monkeypatch, [0.0] * 10)
+    assert recorder_mod.probe_input_device(0) >= recorder_mod._HEALTHY_RATIO
+    _fake_stream_with_amps(monkeypatch, [0.0, 0.0] + [0.0001] * 3 + [0.13])
+    assert recorder_mod.probe_input_device(0) == 0.0
+
+
+def test_start_waits_for_the_previous_stream_to_close(monkeypatch):
+    """自动重开：上一轮的后台关闭线程还没结束时，start() 先等它，而不是立刻去抢同一个设备。"""
+    import threading
+    import time
+    rec = Recorder({})
+    gate = threading.Event()
+    rec._close_worker = threading.Thread(target=gate.wait, daemon=True)
+    rec._close_worker.start()
+    opened = []
+
+    class Stream:
+        device = 1
+
+        def __init__(self, **_kw):
+            opened.append(time.monotonic())
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+    _install_fake_sounddevice_win(monkeypatch)
+    sys.modules["sounddevice"].InputStream = lambda **kw: Stream(**kw)
+    monkeypatch.setattr(Recorder, "_start_guard", lambda self: None)
+    threading.Timer(0.4, gate.set).start()         # 关闭线程 0.4 秒后才结束
+    t0 = time.monotonic()
+    rec.start()
+    try:
+        assert opened and opened[0] - t0 >= 0.35, "没有等上一轮的流关闭就去开新的"
+        assert rec._close_worker is None
+    finally:
+        rec._inactive_event.set()
+        rec.stop()

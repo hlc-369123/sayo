@@ -1331,7 +1331,7 @@ def run_gui(settings: Settings) -> int:
                         f"T3_paste_call={(t_done - t_paste) * 1000:.0f}ms "
                         f"total_from_emit={(t_done - t_emit) * 1000:.0f}ms "
                         f"chars={len(result.text)} "
-                        f"llm_in_path={'本机大模型整理' in result.applied}",
+                        f"llm_in_path={any('大模型整理' in a for a in result.applied)}",
                         "latency.log")
 
             threading.Thread(target=_work, daemon=True, name="sayo-paste").start()
