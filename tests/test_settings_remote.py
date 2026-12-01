@@ -48,7 +48,7 @@ def test_default_source_is_local_and_remote_form_is_hidden(tmp_path, app):
     assert w.fr_llm_local.isHidden() is False
     assert w.fr_llm_remote.isHidden() is True
     assert w._remote_form() == {"remote_base_url": "", "remote_api_key": "",
-                                "remote_model": "", "remote_timeout_s": 30}
+                                "remote_model": "", "remote_timeout_s": 30, "remote_extra_body": ""}
 
 
 def test_switching_source_swaps_the_visible_group(tmp_path, app):
@@ -69,7 +69,7 @@ def test_remote_form_reads_the_fields_and_strips_spaces(tmp_path, app):
     w.sp_remote_timeout.setValue(45)
     assert w._remote_form() == {"remote_base_url": "https://llm.example/v1/",
                                 "remote_api_key": "sk-test", "remote_model": "test-model",
-                                "remote_timeout_s": 45}
+                                "remote_timeout_s": 45, "remote_extra_body": ""}
 
 
 def test_saved_remote_settings_prefill_the_form(tmp_path, app):
@@ -100,3 +100,11 @@ def test_connection_test_result_is_shown_without_freezing(tmp_path, app, monkeyp
     assert w.btn_remote_test.isEnabled() and "连接成功" in w.lb_remote_test.text()
     w._on_remote_tested(False, "外部大模型拒绝了请求（HTTP 401）：API Key 无效或没有权限")
     assert "401" in w.lb_remote_test.text()
+
+
+def test_extra_body_field_round_trips(tmp_path, app):
+    w, _ = _window(tmp_path, llm_backend="remote",
+                   remote_extra_body='{"thinking": {"type": "disabled"}}')
+    assert w.ed_remote_extra.text() == '{"thinking": {"type": "disabled"}}'
+    w.ed_remote_extra.setText('  {"a": 1} ')
+    assert w._remote_form()["remote_extra_body"] == '{"a": 1}'

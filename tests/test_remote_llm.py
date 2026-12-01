@@ -307,3 +307,36 @@ def test_pipeline_overlay_hint_for_remote(tmp_path, monkeypatch):
     p, storage, _ = _pipeline(tmp_path, monkeypatch, organize_llm=False)
     assert p.uses_remote_llm("dictate") is False and p.uses_remote_llm("ask") is True
     storage.close()
+
+
+# ---------------------------------------------------------------- 附加请求参数
+def test_extra_body_is_merged_into_the_request(monkeypatch):
+    eng, wire = _engine(remote_extra_body='{"thinking": {"type": "disabled"}}'), _Transport("好的")
+    monkeypatch.setattr(eng, "_post", wire)
+    eng._generate("s", "u")
+    sent = _payload(wire.requests[0])
+    assert sent["thinking"] == {"type": "disabled"}
+    assert sent["model"] == "test-model" and sent["stream"] is False   # 其余字段不受影响
+
+
+@pytest.mark.parametrize("raw,fragment", [
+    ("not json", "不是合法的 JSON"),
+    ("[1, 2]", "必须是一个 JSON 对象"),
+])
+def test_invalid_extra_body_is_reported_and_nothing_is_sent(raw, fragment, monkeypatch):
+    calls = []
+    eng = _engine(remote_extra_body=raw)
+    monkeypatch.setattr(eng, "_post", lambda request, timeout: calls.append(request))
+    out, source = eng.organize("这是一段需要整理的口述内容，里面有二十多个字")
+    assert source == "error" and fragment in out and out.startswith("[外部大模型整理失败：")
+    assert calls == []
+    ok, msg, _ = eng.ping()
+    assert ok is False and fragment in msg
+
+
+def test_blank_extra_body_sends_the_plain_request(monkeypatch):
+    assert DEFAULT_SETTINGS["remote_extra_body"] == ""
+    eng, wire = _engine(remote_extra_body="   "), _Transport("好的")
+    monkeypatch.setattr(eng, "_post", wire)
+    eng._generate("s", "u")
+    assert set(_payload(wire.requests[0])) == {"model", "messages", "temperature", "max_tokens", "stream"}

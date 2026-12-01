@@ -653,6 +653,11 @@ class SettingsWindow(QWidget):
         form.addRow("API Key", self.ed_remote_key)
         form.addRow("模型名称", self.ed_remote_model)
         form.addRow("最长等待", self.sp_remote_timeout)
+        self.ed_remote_extra = QLineEdit(self.settings.get("remote_extra_body", ""))
+        self.ed_remote_extra.setPlaceholderText('可选，JSON 对象，例如 {"thinking": {"type": "disabled"}}')
+        self.ed_remote_extra.setToolTip(
+            "原样合并进每次请求体，可用来关闭模型的思考过程等；必须是 JSON 对象，留空即不发")
+        form.addRow("附加参数", self.ed_remote_extra)
         remote_lay.addLayout(form)
         test_row = QHBoxLayout()
         self.btn_remote_test = QPushButton("测试连接")
@@ -710,6 +715,7 @@ class SettingsWindow(QWidget):
             "remote_api_key": self.ed_remote_key.text().strip(),
             "remote_model": self.ed_remote_model.text().strip(),
             "remote_timeout_s": int(self.sp_remote_timeout.value()),
+            "remote_extra_body": self.ed_remote_extra.text().strip(),
         }
 
     def _test_remote(self) -> None:
@@ -1087,6 +1093,18 @@ class SettingsWindow(QWidget):
                 "以下按键无法注册为热键：\n  · " + "\n  · ".join(bad) + "\n\n" + advice)
             return
         backend = self.cb_llm_backend.currentData() or "local"
+        if backend == "remote" and self._remote_form()["remote_extra_body"]:
+            # 附加参数写错会让之后的每一次请求都失败：保存前就拦下来
+            import json as _json
+            try:
+                extra_ok = isinstance(_json.loads(self._remote_form()["remote_extra_body"]), dict)
+            except ValueError:
+                extra_ok = False
+            if not extra_ok:
+                QMessageBox.warning(
+                    self, "附加参数不是 JSON 对象",
+                    "「附加参数」必须是 JSON 对象（形如 {\"key\": value}），或者留空。\n本次未保存。")
+                return
         if backend == "remote" and self.settings.get("llm_backend", "local") != "remote":
             # 第一次切到外部大模型：把「会联网发送什么」说清楚，由用户确认
             if QMessageBox.question(

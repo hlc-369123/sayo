@@ -76,21 +76,44 @@ class RemoteTextEngine(LocalTextEngine):
         with urllib.request.urlopen(request, timeout=timeout) as resp:
             return resp.read()
 
+    def _extra_body(self) -> dict:
+        """设置里的「附加参数」（一个 JSON 对象），原样合并进每次请求体。
+
+        很多模型默认带「思考」过程，整理一句话要等好几秒；服务方通常提供一个请求参数来关掉它。
+        这里不认识任何具体服务，只负责把用户写的参数原样带上。留空即不发；
+        写了但不是 JSON 对象时抛 ValueError，由 _generate 转成如实的失败提示，不悄悄忽略。
+        """
+        raw = str(self.settings.get("remote_extra_body", "") or "").strip()
+        if not raw:
+            return {}
+        try:
+            value = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"附加请求参数不是合法的 JSON：{exc}") from exc
+        if not isinstance(value, dict):
+            raise ValueError('附加请求参数必须是一个 JSON 对象（形如 {"key": value}）')
+        return value
+
     def _generate(self, system: str, user: str, max_tokens: int = 512,
                   temperature: float = 0.2) -> str:
         base, key, model = self._config()
         if not (base and key and model):
             raise RuntimeError("外部大模型未配置：需要接口地址、API Key 和模型名")
-        payload = json.dumps({
+        payload = {
             "model": model,
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": user}],
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
-        }, ensure_ascii=False).encode("utf-8")
+        }
+        try:
+            payload.update(self._extra_body())
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
-            self.endpoint, data=payload, method="POST",
+            self.endpoint, data=data, method="POST",
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {key}",
                      "User-Agent": "sayo-remote-llm"})

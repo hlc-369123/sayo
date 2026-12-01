@@ -181,6 +181,7 @@ DEFAULT_SETTINGS: dict = {
     "remote_api_key": "",      # 明文保存在本机配置文件里
     "remote_model": "",
     "remote_timeout_s": 30,    # 单次请求最长等待（秒）；超时则保留规则润色原文
+    "remote_extra_body": "",   # 可选：原样合并进每次请求体的 JSON 对象（例如关闭模型的思考过程以提速），留空即不发
     "offline_lock": True,  # True = 主动封锁所有出站 socket（进程级硬约束）
     "launch_at_login": False,
 }
