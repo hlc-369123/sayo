@@ -93,6 +93,7 @@ jobs:
           choco install innosetup --no-progress -y
           # packaging/windows.iss 用简体中文语言包做安装器界面：语言包随仓库分发（packaging/
           # ChineseSimplified.isl），安装脚本按源码目录引用，不依赖编译器安装目录里有没有 Languages。
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
                   Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) { throw "找不到 ISCC.exe，Inno Setup 没有装上" }
       - name: 构建
