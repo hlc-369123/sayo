@@ -71,26 +71,10 @@ jobs:
       - name: 安装 Inno Setup
         run: |
           choco install innosetup --no-progress -y
-          # packaging/windows.iss 用简体中文语言包做安装器界面，而 Inno Setup 6.5 起的安装程序
-          # （包括构建机预装的 6.7.x）不再自带它：从 Inno Setup 官方仓库取一份放进编译器的 Languages 目录。
-          # 先按当前编译器的版本号取对应标签下的文件（6.x 在 Unofficial 目录，新版已转正），取不到再用 main 分支的。
-          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+          # packaging/windows.iss 用简体中文语言包做安装器界面：语言包随仓库分发（packaging/
+          # ChineseSimplified.isl），安装脚本按源码目录引用，不依赖编译器安装目录里有没有 Languages。
                   Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) { throw "找不到 ISCC.exe，Inno Setup 没有装上" }
-          $langDir = Join-Path (Split-Path $iscc) 'Languages'
-          New-Item -ItemType Directory -Force -Path $langDir | Out-Null
-          $vi = (Get-Item $iscc).VersionInfo
-          $tag = 'is-' + ($vi.FileMajorPart, $vi.FileMinorPart, $vi.FileBuildPart -join '_')
-          $base = 'https://raw.githubusercontent.com/jrsoftware/issrc/'
-          $target = Join-Path $langDir 'ChineseSimplified.isl'
-          $candidates = @("$base$tag/Files/Languages/Unofficial/ChineseSimplified.isl",
-                          "$base$tag/Files/Languages/ChineseSimplified.isl",
-                          "${base}main/Files/Languages/ChineseSimplified.isl")
-          foreach ($u in $candidates) {
-            try { Invoke-WebRequest -Uri $u -OutFile $target -ErrorAction Stop; Write-Host "语言包：$u"; break }
-            catch { Write-Host "取不到，试下一个：$u" }
-          }
-          if (-not (Test-Path $target)) { throw "无法获取 ChineseSimplified.isl，安装器编译会失败" }
 
       - name: 构建
         shell: pwsh
