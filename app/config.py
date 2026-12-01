@@ -12,7 +12,7 @@ from pathlib import Path
 
 APP_NAME = "轻述 sayo"
 APP_ID = "sayo"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.0"  # 包含 main 上 v1.0.3 的全部内容
 SAMPLE_RATE = 16000  # SenseVoice / Silero VAD 均要求 16 kHz 单声道
 CHANNELS = 1
 
@@ -95,9 +95,11 @@ AUDIO_DIR = user_data_dir() / "audio"
 
 DEFAULT_SETTINGS: dict = {
     # ---- 快捷键 ----
-    # Windows 默认听写键 = 单个 Alt（按住/轻按都自然，符合语音输入习惯）；
-    # macOS 仍用 ⌘+Shift+空格（系统对单键修饰键限制较多）。
-    "hotkey_dictate": "cmd+shift+space" if sys.platform == "darwin" else "alt",
+    # Windows 默认听写键 = Ctrl+Alt+空格。
+    # 早期版本用过单个 Alt，但 Windows 上单键热键是「按下即触发」，
+    # 用户按 Alt+Tab 切窗口 / Alt+F4 关窗口时会被顺带开关一次听写，
+    # 属于高频误触，故改为三键组合。macOS 仍用 ⌘+Shift+空格。
+    "hotkey_dictate": "cmd+shift+space" if sys.platform == "darwin" else "ctrl+alt+space",
     # ⌘+Shift+A 被 macOS 系统保留，Carbon 注册成功但不派发；用 E 代替
     "hotkey_ask": "cmd+shift+e" if sys.platform == "darwin" else "ctrl+shift+e",
     "push_to_talk": False,  # True = 按住说话、松开结束
@@ -136,6 +138,9 @@ DEFAULT_SETTINGS: dict = {
     "interaction_sound": True,  # 交互声音：开始/结束听写的提示音
     "mute_others_during_input": False,  # 语音输入时静音其他活动音频（录音开始静音系统输出，结束恢复）
     "input_device": None,  # 听写输入麦克风：None=跟随系统默认；整数=sounddevice 设备索引
+    # 自动自检选中的设备名（按名字记，索引会随设备插拔漂移）。
+    # 用户没有显式指定 input_device 时，下次启动先试这台，避免重复探测。
+    "auto_input_device_name": "",
     "ax_guide_auto": True,  # 辅助功能未授权时，启动后自动弹出授权引导窗口
     # ---- 文本润色（全部本地规则，可叠加本地 LLM）----
     "postprocess": {
@@ -267,6 +272,14 @@ class Settings:
             if str(self._data.get("hotkey_dictate", "")).lower() == "ctrl+shift+space":
                 self._data["hotkey_dictate"] = "alt"
             self._data["hotkey_alt_default_v4"] = True
+            self.save()
+        # v5：单键 Alt 在 Windows 上按下即触发，Alt+Tab / Alt+F4 会顺带
+        # 开关一次听写（实测高频误触）。把仍停留在 "alt" 的配置改回三键组合。
+        # 只在值恰好是 "alt" 时迁移，用户自定义过的其它组合键一律不动。
+        if sys.platform == "win32" and not self._data.get("hotkey_alt_to_combo_v5"):
+            if str(self._data.get("hotkey_dictate", "")).strip().lower() == "alt":
+                self._data["hotkey_dictate"] = "ctrl+alt+space"
+            self._data["hotkey_alt_to_combo_v5"] = True
             self.save()
         # 旧配置若停留在最早的「极光 aurora」且无 overlay_style 键，补上默认浮层样式，
         # 不再强制改主题（保留用户当时的视觉选择）。

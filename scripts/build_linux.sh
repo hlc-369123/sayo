@@ -16,7 +16,7 @@ if [[ ! -x "$VENV/bin/python" ]]; then python3 -m venv "$VENV"; fi
 
 echo "=== 2/5 图标与模型完整性 ==="
 QT_QPA_PLATFORM=offscreen "$VENV/bin/python" scripts/make_icon.py
-"$VENV/bin/python" scripts/verify_offline.py --check-models
+"$VENV/bin/python" scripts/verify_offline.py --check-models --expect-unbundled
 
 echo "=== 3/5 单元测试 ==="
 PYTEST_TMP="$(mktemp -d)"

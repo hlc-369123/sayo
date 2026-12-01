@@ -333,7 +333,11 @@ class SettingsWindow(QWidget):
         f.addRow("听写快捷键", self.ed_hotkey)
         f.addRow("Ask / 编辑快捷键", self.ed_hotkey_ask)
         if IS_WIN:
-            hint_left = QLabel("默认听写键是单按 Alt；点击输入框后可改录单个 Alt / Ctrl / Win 或组合键；退格 / Esc 清空")
+            # 默认值由 DEFAULT_SETTINGS 推导，不再写死「单按 Alt」——那个默认值
+            # 已因误触改为三键组合，写死的文案会与新默认值自相矛盾。
+            hint_left = QLabel(
+                f"默认听写键是 {default_hotkey_hint()}；"
+                "点击输入框后可改录单个 Alt / Ctrl / Win 或组合键；退格 / Esc 清空")
             hint_right = QLabel("系统级热键，免授权；保存后立即生效")
         else:
             hint_left = QLabel("点击输入框后按键即可录入：组合键（⌘+Shift+空格）或单个键（Option / fn / 字母）；退格清空")
@@ -524,7 +528,12 @@ class SettingsWindow(QWidget):
             cur = self.settings.get("input_device")
         self.cb_input_device.blockSignals(True)
         self.cb_input_device.clear()
-        self.cb_input_device.addItem("跟随系统默认（自动检测）", None)
+        # 把自检选中的设备显示出来：否则用户看到「跟随系统默认」，
+        # 却不知道自己那台坏了、程序其实在用另一台，排查时无从下手。
+        auto_name = str(self.settings.get("auto_input_device_name") or "").strip()
+        auto_label = (f"跟随系统默认（自动使用：{auto_name}）" if auto_name
+                      else "跟随系统默认（自动检测）")
+        self.cb_input_device.addItem(auto_label, None)
         try:
             from ..core.recorder import Recorder
             devs = Recorder.devices()

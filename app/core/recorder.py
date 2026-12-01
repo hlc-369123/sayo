@@ -136,6 +136,13 @@ class Recorder:
         self._silent_checked = False
         self._close_worker = None  # 上一轮流的后台关闭线程（见 stop），重开前要先等它
         self.auto_device_note = ""  # 自动绕开坏设备时的说明，供状态栏/日志使用
+        # 自动选中的设备名：由 Controller 写回 settings.json，
+        # 下次启动不必重新把每台设备都探一遍（实测 4 个输入设备 ~573ms）。
+        self.auto_device_name = ""
+        if not Recorder._last_good_name:
+            saved = str(settings.get("auto_input_device_name") or "").strip()
+            if saved:
+                Recorder._last_good_name = saved
         # ---- 无死锁停流状态 --------------------------------------------
         # macOS 上直接调 stream.stop()/Pa_StopStream 会与 CoreAudio IO 线程
         # 的 startStopCallback 互锁（PortAudio #1174）。正确顺序是：让音频
@@ -247,8 +254,13 @@ class Recorder:
             return set()
 
     @staticmethod
-    def _input_candidates(default_idx: int | None) -> list[tuple[int, str]]:
-        """候选输入设备，内置麦克风优先（探测到健康设备即可提前结束）。"""
+    def _input_candidates(default_idx: int | None,
+                          preferred: str | None = None) -> list[tuple[int, str]]:
+        """候选输入设备：上次自检可用的设备最优先，其余内置麦克风优先。
+
+        preferred 放在最前，是为了让「默认设备又坏了」的情况一次命中：
+        否则每次都要把内置麦之后那堆虚拟设备重新探一遍（实测 ~573ms）。
+        """
         try:
             import sounddevice as sd
         except Exception:
@@ -264,9 +276,10 @@ class Recorder:
             low = name.lower()
             builtin = any(k in low for k in
                           ("built-in", "内建", "内置", "麦克风", "microphone", "macbook"))
-            out.append((0 if builtin else 1, i, name))
-        out.sort(key=lambda t: (t[0], t[1]))
-        return [(i, name) for _, i, name in out]
+            out.append((0 if preferred and name == preferred else 1,
+                        0 if builtin else 1, i, name))
+        out.sort(key=lambda t: (t[0], t[1], t[2]))
+        return [(i, name) for _, _b, i, name in out]
 
     @classmethod
     def invalidate_device_cache(cls) -> None:
@@ -286,6 +299,19 @@ class Recorder:
                     str(sd.query_devices(kind="output").get("name", "")))
         except Exception:
             return False
+
+    @classmethod
+    def _remembered_name(cls) -> str | None:
+        """上次自检确认可用的设备名（可能来自上一进程写下的设置）。"""
+        return cls._last_good_name or None
+
+    def _remember_chosen(self, index: int | None) -> None:
+        """记下这次实际选中的设备名，供 Controller 落盘与下次启动复用。"""
+        if index is None:
+            self.auto_device_name = ""
+            return
+        self.auto_device_name = (Recorder._last_good_name
+                                 or self._device_name(index) or "")
 
     @classmethod
     def _last_good_device(cls) -> tuple[int | None, str]:
@@ -310,7 +336,8 @@ class Recorder:
                 default_idx = int(sd.default.device[0])
             except Exception:
                 default_idx = None
-            return [idx for idx, _name in self._input_candidates(default_idx)
+            return [idx for idx, _name in
+                    self._input_candidates(default_idx, self._remembered_name())
                     if idx != failed]
         except Exception:
             return []
@@ -341,16 +368,22 @@ class Recorder:
         cached = Recorder._device_cache.get(sig)
         fresh = cached and time.time() - cached[0] < _CACHE_TTL
         if fresh:
+            self._remember_chosen(cached[1])
             return cached[1], cached[2]
         if not blocking:
             # 录音路径零等待：有旧缓存就沿用；没有（设备列表刚变）就按名字找回上次
             # 自检选中的可用设备。都没有才跟随系统默认，输入流假死仍有 _looks_silent
             # 报警 + restart_recording 强制重探兜底。
             if cached:
+                self._remember_chosen(cached[1])
                 return cached[1], cached[2]
-            return self._last_good_device()
+            idx, note = self._last_good_device()
+            self._remember_chosen(idx)
+            return idx, note
         if not _PROBE_LOCK.acquire(blocking=False):
-            return (cached[1] if cached else None), (cached[2] if cached else "")
+            idx = cached[1] if cached else None
+            self._remember_chosen(idx)
+            return idx, (cached[2] if cached else "")
         try:
             import sounddevice as sd
             try:
@@ -368,7 +401,8 @@ class Recorder:
             if score is not None and score >= _HEALTHY_RATIO:
                 pass  # 默认设备健康，继续跟随系统
             else:
-                for idx, name in self._input_candidates(default_idx):
+                for idx, name in self._input_candidates(
+                        default_idx, self._remembered_name()):
                     s = probe_input_device(idx)
                     if s is not None and s >= _HEALTHY_RATIO:
                         chosen, note = idx, (
@@ -377,6 +411,7 @@ class Recorder:
                         Recorder._last_good_name = name
                         break
             Recorder._device_cache[sig] = (time.time(), chosen, note)
+            self._remember_chosen(chosen)
             return chosen, note
         except Exception:
             Recorder._device_cache[sig] = (time.time(), None, "")

@@ -21,7 +21,7 @@ if [[ ! -x "$VENV/bin/python" ]]; then python3 -m venv "$VENV"; fi
 echo "=== 2/6 图标（安装包不含模型，模型完整性不再影响构建） ==="
 QT_QPA_PLATFORM=offscreen "$VENV/bin/python" scripts/make_icon.py
 if [[ -d "$ROOT/models/sensevoice" && "${SAYO_SKIP_MODEL_CHECK:-0}" != "1" ]]; then
-  "$VENV/bin/python" scripts/verify_offline.py --check-models || true
+  "$VENV/bin/python" scripts/verify_offline.py --check-models --expect-unbundled || true
 fi
 
 echo "=== 3/6 单元测试 ==="
