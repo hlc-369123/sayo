@@ -68,3 +68,24 @@ def test_choose_output_matrix():
     assert focus.choose_output(None, unknown="paste")[0] == "paste"
     assert focus.choose_output(None, smart=False)[0] == "paste", "关闭智能输出应恢复原行为"
     assert "焦点不明确" in focus.choose_output(None)[1]
+
+
+def test_default_unknown_policy_is_clipboard():
+    """焦点判不准（桌面/Finder/某些 App）时默认只写剪贴板，绝不模拟 ⌘V。
+
+    回归：旧默认 "paste" 会让前台是桌面时把 ⌘V 粘成「桌面文件」
+    （按完听写桌面多出文本框）。锁住默认值为 clipboard，防止被改回。
+    """
+    from app.config import DEFAULT_SETTINGS
+    assert DEFAULT_SETTINGS["smart_output_when_unknown"] == "clipboard"
+    # 用配置默认值跑一遍：None 必须落到 clipboard 分支（不模拟按键）
+    action, _ = focus.choose_output(
+        None, smart=True,
+        unknown=DEFAULT_SETTINGS["smart_output_when_unknown"],
+    )
+    assert action == "clipboard", "判不准时不得模拟粘贴，只写剪贴板"
+    # 真正在输入框里（focused=True）不受影响，仍自动粘贴
+    assert focus.choose_output(
+        True, smart=True,
+        unknown=DEFAULT_SETTINGS["smart_output_when_unknown"],
+    )[0] == "paste"

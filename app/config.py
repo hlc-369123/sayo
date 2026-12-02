@@ -128,7 +128,11 @@ DEFAULT_SETTINGS: dict = {
     # 旧开关会连带关掉增量解码引擎，正是「经典模式一片空白」的根因。
     "live_interval_ms": 450,  # 每约 0.45s 重解码当前句，后续语音会修正前面已显示的字
     "smart_output": True,  # 有输入框焦点才粘贴；无焦点只写剪贴板
-    "smart_output_when_unknown": "paste",  # 焦点无法判断时：paste（默认，保证「说了就出字」）/ clipboard（保守，只复制需手动 ⌘V）
+    # 焦点无法判断（None，常见于桌面/Finder 或某些不暴露 AX 焦点的 App）时的默认动作。
+    # 旧默认 "paste" 会在前台是桌面时把 ⌘V 粘成「桌面文件」（按完听写桌面多出文本框的根因）。
+    # 现默认 "clipboard"：判不准就只写剪贴板、绝不模拟按键，避免在桌面/任意位置乱粘；
+    # 想要「说了就出字、宁可粘到前台」可手动改回 "paste"。
+    "smart_output_when_unknown": "clipboard",
     "first_run_done": False,  # 首次启动弹出「怎么用」引导
     "theme": "aurora",  # 内置主题 key，见 app/ui/themes.py THEMES（默认极光：文字+曲线无底板）
     "overlay_style": "pill",  # 浮层样式：pill（单条胶囊，默认）/ classic（文字/曲线两窗）
