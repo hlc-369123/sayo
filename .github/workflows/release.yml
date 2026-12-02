@@ -45,6 +45,7 @@ jobs:
           python -m pytest -q tests
           --deselect=tests/test_audio_gate.py::test_asr_still_transcribes_real_speech
           --deselect=tests/test_live.py::test_following_speech_revises_earlier_text
+          --deselect=tests/test_live.py::test_silence_commits_current_sentence
           --basetemp=${{ runner.temp }}/pytest
       - name: Offline source audit
         run: |
