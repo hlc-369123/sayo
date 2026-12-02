@@ -50,8 +50,47 @@ jobs:
         run: |
           python -c "import sys; from app.core.offline import audit_source; hits = audit_source('app'); print('联网关键字命中:', len(hits)); [print(h) for h in hits]; sys.exit(1 if hits else 0)"
 
-  macos:
-    name: macOS 安装包（DMG / PKG）
+  # 同一份源码，按架构各出一个原生安装包：
+  #  - arm64：在 Apple Silicon runner（macos-latest）上构建，M 系列芯片原生运行，不走 Rosetta。
+  #  - x86_64：在 Intel runner（macos-15-intel）上构建，Intel Mac 原生运行。
+  # 两个 runner 装的都是 x86_64 或 arm64 的 Python，PyInstaller 产出的 sayo.app
+  # 二进制架构随之而定（spec 里 target_arch=None = 跟随构建机解释器）。
+  # 关键修复：此前只有一个 macos-15-intel job，Apple Silicon 用户拿到 x86_64 包
+  # 全程 Rosetta 翻译，CoreML/音频/事件 tap 在翻译层易挂起（2026-12-02 复现）。
+  macos-arm64:
+    name: macOS 安装包（Apple Silicon · arm64）
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: 构建（arm64 原生）
+        run: bash scripts/build_macos.sh
+      - name: 重命名为 arm64 资产名 + 生成 sha256
+        run: |
+          set -euo pipefail
+          cd dist
+          # build_macos.sh 产出 sayo-<v>-macos.{dmg,pkg}，按架构重命名区分
+          V="$(sed -n 's/^APP_VERSION = "\(.*\)"$/\1/p' ../app/config.py | head -1)"
+          for ext in dmg pkg; do
+            if [ -f "sayo-$V-macos.$ext" ]; then
+              mv "sayo-$V-macos.$ext" "sayo-$V-macos-arm64.$ext"
+              shasum -a 256 "sayo-$V-macos-arm64.$ext" > "sayo-$V-macos-arm64.$ext.sha256"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-packages
+          path: |
+            dist/sayo-*-macos-arm64.dmg
+            dist/sayo-*-macos-arm64.pkg
+            dist/sayo-*-macos-arm64.*.sha256
+          if-no-files-found: error
+
+  macos-x86_64:
+    name: macOS 安装包（Intel · x86_64）
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -59,21 +98,26 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - name: 构建
+      - name: 构建（x86_64 原生）
         run: bash scripts/build_macos.sh
-      - name: 生成 sha256
+      - name: 重命名为 x86_64 资产名 + 生成 sha256
         run: |
+          set -euo pipefail
           cd dist
-          for f in sayo-*-macos.dmg sayo-*-macos.pkg; do
-            [ -f "$f" ] && shasum -a 256 "$f" > "$f.sha256"
+          V="$(sed -n 's/^APP_VERSION = "\(.*\)"$/\1/p' ../app/config.py | head -1)"
+          for ext in dmg pkg; do
+            if [ -f "sayo-$V-macos.$ext" ]; then
+              mv "sayo-$V-macos.$ext" "sayo-$V-macos-x86_64.$ext"
+              shasum -a 256 "sayo-$V-macos-x86_64.$ext" > "sayo-$V-macos-x86_64.$ext.sha256"
+            fi
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-packages
+          name: macos-x86_64-packages
           path: |
-            dist/sayo-*-macos.dmg
-            dist/sayo-*-macos.pkg
-            dist/sayo-*-macos.*.sha256
+            dist/sayo-*-macos-x86_64.dmg
+            dist/sayo-*-macos-x86_64.pkg
+            dist/sayo-*-macos-x86_64.*.sha256
           if-no-files-found: error
 
   windows:
@@ -115,7 +159,7 @@ jobs:
 
   publish:
     name: 挂到 Release
-    needs: [tests, macos, windows]
+    needs: [tests, macos-arm64, macos-x86_64, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -127,6 +171,15 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag_name || github.ref_name }}
-          files: release-files/**
+          files: |
+            release-files/sayo-*-macos-arm64.dmg
+            release-files/sayo-*-macos-arm64.pkg
+            release-files/sayo-*-macos-arm64.*.sha256
+            release-files/sayo-*-macos-x86_64.dmg
+            release-files/sayo-*-macos-x86_64.pkg
+            release-files/sayo-*-macos-x86_64.*.sha256
+            release-files/sayo-*-windows-setup.exe
+            release-files/sayo-*-windows-x64.zip
+            release-files/sayo-*-windows*.sha256
           fail_on_unmatched_files: false
           generate_release_notes: true
