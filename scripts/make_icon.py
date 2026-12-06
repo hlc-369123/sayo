@@ -3,16 +3,16 @@
 
 平台差异（必须区分，否则 Windows 图标会变回难看的直角黑方块）：
 
-  · macOS 26+（Tahoe）图标规范：系统对 icns 画布边缘做 alpha 检测——
-    只要边缘像素 alpha ≤ 252（例如透明圆角、半透明抗锯齿边），就被判定为
-    旧式图标，强制缩小并垫上系统底板，看起来像「图标外面一圈白的」。
-    因此 macOS 打包前做一次「满幅方角化」：画布全不透明、背景延伸到边缘、
-    圆角交给系统 squircle 蒙版裁切。
+  · macOS：图标做成「圆角 + 四周透明留白」（make_macos_icon，图形约 74% 居中）。
+    早期版本用「满幅方角化 + 赌系统裁圆角」，但 macOS 27 不再对铺满图标自动
+    套 squircle 蒙版，导致 Launchpad/桌面显示成方角黑块（客户实测）。故改为把
+    圆角和留白直接画进图标本身，任何系统都显示圆角。
 
-  · Windows 不做方角化：桌面/任务栏快捷方式直接显示 ICO 自身的 alpha，
-    必须保留源图的透明圆角，才能与 WorkBuddy 等应用的圆角图标风格一致。
-    若也做满幅方角，桌面图标就会显示成直角黑方块（历史 bug）。
+  · Windows 不做方角化也不裁圆角：桌面/任务栏快捷方式直接显示 ICO 自身的 alpha，
+    必须保留源图的透明圆角。若做满幅方角，桌面图标就显示成直角黑方块（历史 bug）。
     无 Pillow 环境时用仓库里的 .workbuddy/build_icons.py（标准库实现）兜底。
+
+  · Linux：保留源图透明圆角。
 """
 from __future__ import annotations
 
@@ -61,20 +61,49 @@ def make_full_bleed(img) -> "Image.Image":
 
 
 
-def make_rounded(out_img) -> Path:
-    """生成 README 用的圆角透明图标：与桌面图标同源，圆角由系统 squircle 比例模拟。"""
-    from PIL import Image, ImageDraw
+def make_macos_icon(img) -> "Image.Image":
+    """macOS 图标：圆角 + 四周透明留白，任何系统都显示圆角（不依赖系统裁切）。
 
-    w, h = out_img.size
-    # macOS app icon 圆角比例约 22.4%；4× 超采样让边缘平滑
+    旧实现用 make_full_bleed 把图标做成「满幅方角铺满 1024」，赌 macOS 对铺满
+    图标自动套 squircle 圆角蒙版——但 macOS 27（客户实测）不再裁，方角黑底直接
+    露出（Launchpad 显示成方块）。现改为把圆角+留白直接画进图标本身：
+    黑底图形缩到约 74% 居中、四周透明、四角按 squircle 比例圆角。
+    背景保持不透明黑（图形本体），只是四周留白为透明。
+    """
+    from PIL import Image, ImageDraw, ImageFilter
+
+    img = img.convert("RGBA")
+    w, h = img.size
+    # 图形占比：macOS 图标惯例 ~74%，四周留白
+    scale = 0.74
+    inner = int(round(w * scale))
+    small = img.resize((inner, inner), Image.LANCZOS)
+    # 画布
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    off = (w - inner) // 2
+    canvas.alpha_composite(small, (off, off))
+    # 圆角蒙版（squircle 比例 ~22.4% of 内框），4× 超采样平滑
     ss = 4
-    radius = int(round(w * 0.2237))
+    radius = int(round(inner * 0.2237))
     mask = Image.new("L", (w * ss, h * ss), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        (0, 0, w * ss - 1, h * ss - 1), radius=radius * ss, fill=255)
+    # 只对「图形所在的内框区域」裁圆角（四周留白已是透明，不影响）
+    d = ImageDraw.Draw(mask)
+    d.rounded_rectangle(
+        (off * ss, off * ss, (off + inner) * ss - 1, (off + inner) * ss - 1),
+        radius=radius * ss, fill=255)
     mask = mask.resize((w, h), Image.LANCZOS)
+    canvas.putalpha(mask)
+    return canvas
+
+
+def make_rounded(out_img) -> Path:
+    """生成 README 用的圆角透明图标：与桌面图标同源（已含圆角+留白），直接输出。
+
+    out_img 在 macOS 上已是 make_macos_icon 产出的「圆角+四周透明留白」图，
+    直接保存即可；不再二次裁角（避免把留白也裁掉）。"""
+    from PIL import Image
+
     rounded = out_img.convert("RGBA")
-    rounded.putalpha(mask)
     out = ASSETS / "icon-rounded.png"
     rounded.save(str(out))
     return out
@@ -106,9 +135,10 @@ def make_png_ico() -> Path:
         return out
 
     if sys.platform == "darwin":
-        out_img = make_full_bleed(img)
+        # macOS：圆角 + 四周透明留白，任何系统都显示圆角（不赌系统裁切）
+        out_img = make_macos_icon(img)
     else:
-        # 桌面图标：保留透明圆角，绝不铺满方角
+        # Linux 桌面图标：保留源图透明圆角，绝不铺满方角
         out_img = img.convert("RGBA")
         if out_img.size != (SIZE, SIZE):
             out_img = out_img.resize((SIZE, SIZE), Image.LANCZOS)

@@ -130,12 +130,23 @@ def text_input_focused() -> bool | None:
 
 
 def choose_output(focused: bool | None, *, smart: bool = True,
-                  unknown: str = "clipboard") -> tuple[str, str]:
-    """把焦点判定翻译成输出动作与浮层提示，便于离线单测。"""
+                  unknown: str = "paste") -> tuple[str, str]:
+    """把焦点判定翻译成输出动作与浮层提示，便于离线单测。
+
+    三态区分（关键）：
+    - focused True  → 在输入框，粘贴
+    - focused False → 明确不在输入框（如桌面/文件管理器），只写剪贴板，
+                      避免 ⌘V 在桌面粘成文件
+    - focused None  → 判不准（微信/Electron 常拒绝 AX 查询、焦点探测超时）。
+                      此时**优先保证出字**（默认粘贴），由 unknown 决定：
+                      unknown="paste"（默认）→ 粘贴；unknown="clipboard" → 只复制。
+    """
     if not smart or focused is True:
         return "paste", "已写入输入框"
     if focused is False:
+        # 明确不在输入框：无论 unknown 都只写剪贴板（这是堵「桌面粘成文件」的关键）
         return "clipboard", f"光标不在输入框 · 已复制到剪贴板（{paste_text()} 粘贴）"
+    # focused is None：判不准
     if unknown == "paste":
         return "paste", "已写入输入框"
     return "clipboard", f"焦点不明确 · 已复制到剪贴板（{paste_text()} 粘贴）"

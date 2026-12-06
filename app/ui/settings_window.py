@@ -315,14 +315,15 @@ class SettingsWindow(QWidget):
         self.ck_smart = QCheckBox("智能输出：有输入框才粘贴，没有输入框只放进剪贴板")
         self.ck_smart.setChecked(bool(s.get("smart_output", True)))
         self.cb_unknown = QComboBox()
-        # clipboard（推荐）在前：焦点判不准时只写剪贴板、绝不模拟按键，
-        # 避免前台是桌面/Finder 时把 ⌘V 粘成「桌面文件」；paste 为旧行为，需手动选。
-        self.cb_unknown.addItems(["clipboard", "paste"])
-        self.cb_unknown.setCurrentText(s.get("smart_output_when_unknown", "clipboard"))
+        # 默认 paste：「判不准」时优先出字（微信等常判不准但你确实在输入框）。
+        # 桌面/Finder「明确不在输入框」永远只写剪贴板，与此项无关（见 choose_output）。
+        self.cb_unknown.addItems(["paste", "clipboard"])
+        self.cb_unknown.setCurrentText(s.get("smart_output_when_unknown", "paste"))
         self.cb_unknown.setToolTip(
-            "微信 / Electron / 桌面 / 部分 App 不暴露焦点控件时（判定不确定），选哪种动作：\n"
-            "· clipboard（推荐）：只把文字放进剪贴板，你自己决定在哪 ⌘V——绝不在桌面乱粘\n"
-            "· paste（旧行为）：自动模拟 ⌘V；若此刻前台是桌面/Finder，会在桌面上粘出一个文本文件"
+            "微信 / Electron / 部分 App 不暴露焦点控件、无法判断时，选哪种动作：\n"
+            "· paste（默认）：自动粘贴，保证「说了就出字」——适合你常在微信里听写\n"
+            "· clipboard：只放进剪贴板、你自己 ⌘V，更保守\n"
+            "注：能明确判断「不在输入框」（如桌面/Finder）时永远只写剪贴板，不会粘成桌面文件，本项不影响。"
         )
         self.cb_theme = QComboBox()
         for key, name in theme_items():
